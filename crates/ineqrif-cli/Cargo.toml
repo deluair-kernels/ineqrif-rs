@@ -1,0 +1,17 @@
+[package]
+name = "ineqrif-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "CLI and in-process benchmark runner for ineqrif-rs."
+
+[[bin]]
+name = "ineqrif"
+path = "src/main.rs"
+
+[[bin]]
+name = "ineqrif-bench"
+path = "src/bin/bench.rs"
+
+[dependencies]
+ineqrif-core = { path = "../ineqrif-core" }

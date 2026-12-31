@@ -1,0 +1,9 @@
+[package]
+name = "ineqrif-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "SOTA Rust + ARM64/NEON suite for inequality indices, Kitagawa-Oaxaca-Blinder, FFL RIF/HDFE/DFL regressions, Chetty mobility, CCFF binscatter, and spatial segregation."
+repository = "https://github.com/deluair/ineqrif-rs"
+
+[dependencies]

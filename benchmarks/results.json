@@ -1,0 +1,151 @@
+{
+  "host": {
+    "cpu": "Apple M4",
+    "os": "Darwin 25.6.0 (arm64)",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.13.18",
+    "numpy": "2.6.0",
+    "scipy": "1.18.1",
+    "has_neon_asm": true,
+    "warmup_runs": 2,
+    "timed_runs": 9
+  },
+  "parity": {
+    "rust_vs_c_o3": "PASS (rtol <= 1e-8)",
+    "rust_vs_python_numpy_scipy": "PASS (rtol <= 1e-6)",
+    "rust_vs_stata": {
+      "stata_version": "19.5 SE",
+      "n_obs": 20000,
+      "max_abs_diff_ineq": 5.115000034638939e-09,
+      "max_abs_diff_oaxaca": 7.065000029449209e-09,
+      "max_abs_diff_rif_beta": 4.7730150387614856e-09,
+      "max_abs_diff_mobility": 3.1394199595524697e-07,
+      "status": "PASS"
+    }
+  },
+  "workloads": {
+    "inequality_500k": {
+      "n": 500000,
+      "rust_neon_median_ms": 19.4072,
+      "rust_neon_min_ms": 15.3197,
+      "rust_neon_max_ms": 21.1542,
+      "checksums": {
+        "gini": 0.40668936738,
+        "theil_l": 0.285278589465,
+        "theil_t": 0.285112363083,
+        "ge2": 0.384155744193,
+        "atkinson_05": 0.132898793456,
+        "atkinson_10": 0.24819521975,
+        "atkinson_20": 0.434735962391,
+        "palma_ratio": 1.911401842594,
+        "top_1_share": 0.058109223257,
+        "pareto_alpha": 3.178771053743,
+        "ge0_within": 0.258903393527,
+        "ge0_between": 0.026375195938,
+        "ge1_within": 0.258992347746,
+        "ge1_between": 0.026120015337
+      },
+      "c_o3_median_ms": 54.572,
+      "speedup_vs_c_o3": 2.81,
+      "python_numpy_scipy_median_ms": 50.0897,
+      "speedup_vs_python": 2.58
+    },
+    "rif_hdfe_250k": {
+      "n": 250000,
+      "rust_neon_median_ms": 69.3208,
+      "rust_neon_min_ms": 67.1415,
+      "rust_neon_max_ms": 72.4687,
+      "checksums": {
+        "q50": 10.20416218211,
+        "density_q50": 0.547702618949,
+        "beta0": 0.151198410845,
+        "beta1": 0.117730912511,
+        "se0": 0.00170714211,
+        "df_absorbed": 699
+      },
+      "c_o3_median_ms": 80.61,
+      "speedup_vs_c_o3": 1.16,
+      "python_numpy_scipy_median_ms": 102.8533,
+      "speedup_vs_python": 1.48
+    },
+    "oaxaca_yun_200k": {
+      "n": 200000,
+      "rust_neon_median_ms": 18.6357,
+      "rust_neon_min_ms": 15.1389,
+      "rust_neon_max_ms": 23.5163,
+      "checksums": {
+        "total_gap": 0.490824819506,
+        "explained": 0.166884983941,
+        "unexplained": 0.323939835565,
+        "endowments": 0.141890190266,
+        "coefficients": 0.299112789095,
+        "interaction": 0.049821840146,
+        "endowments_se": 0.001750920405
+      },
+      "python_numpy_scipy_median_ms": 17.9046,
+      "speedup_vs_python": 0.96
+    },
+    "chetty_mobility_500k": {
+      "n": 500000,
+      "rust_neon_median_ms": 26.8047,
+      "rust_neon_min_ms": 23.2105,
+      "rust_neon_max_ms": 29.5277,
+      "checksums": {
+        "alpha": 32.145596223145,
+        "beta": 0.357088075537,
+        "beta_se": 0.001375269339,
+        "r_25": 41.072798111573,
+        "r_25_se": 0.053486911364,
+        "ige": 0.339925785642,
+        "p_1_5": 0.075286718897,
+        "shorrocks": 0.896799313948
+      },
+      "c_o3_median_ms": 98.192,
+      "speedup_vs_c_o3": 3.66,
+      "python_numpy_scipy_median_ms": 91.4798,
+      "speedup_vs_python": 3.41
+    },
+    "binscatter_ccff_200k": {
+      "n": 200000,
+      "rust_neon_median_ms": 17.4127,
+      "rust_neon_min_ms": 14.0411,
+      "rust_neon_max_ms": 17.8702,
+      "checksums": {
+        "j_selected": 100,
+        "j_imse_rot": 100,
+        "ctrl_beta0": 1.200326477932,
+        "bin0_yhat": 2.385990893078,
+        "bin_last_yhat": 6.635630641295,
+        "wald_chi2": 68802.14830621175
+      },
+      "python_numpy_scipy_median_ms": 76.3549,
+      "speedup_vs_python": 4.39
+    },
+    "dfl_oaxaca_rif_100k": {
+      "n": 100000,
+      "rust_neon_median_ms": 15.6832,
+      "rust_neon_min_ms": 12.708,
+      "rust_neon_max_ms": 16.5478,
+      "checksums": {
+        "total_diff": 0.030540214393,
+        "composition_total": -0.000513379566,
+        "structure_total": 0.031053593959,
+        "pure_composition": -5.522912e-06,
+        "pure_structure": 0.031065678876
+      }
+    },
+    "segregation_hier_50k": {
+      "n": 50000,
+      "rust_neon_median_ms": 5.9664,
+      "rust_neon_min_ms": 3.7282,
+      "rust_neon_max_ms": 8.9662,
+      "checksums": {
+        "total_h": 0.096300153221,
+        "between_h": 0.014686020432,
+        "within_h": 0.081614132789,
+        "total_m": 0.132958845954
+      }
+    }
+  }
+}
