@@ -1,8 +1,10 @@
 //! Chetty, Hendren, Kline, and Saez (2014, QJE) Intergenerational Mobility Suite:
-//! weighted national tie-averaged percentile ranks, rank-rank slope (beta), absolute upward
-//! mobility (r_25, r_75) with exact HC1/cluster delta-method SEs, IGE, QxQ transition
-//! matrices, Shorrocks mobility index, and regional/CZ mobility profiles.
+//! parallel weighted national tie-averaged percentile ranks, rank-rank slope (beta),
+//! absolute upward mobility (r_25, r_75) with exact HC1/cluster delta-method SEs,
+//! IGE, QxQ transition matrices, Shorrocks mobility index, conditional rank-rank mobility,
+//! binned rank-rank curves, and regional/CZ mobility profiles.
 
+use crate::linalg::{ColMatrix, VcovType, WlsResult, wls_fit};
 use crate::simd::weighted_rank_stats;
 use crate::sort::weighted_mid_ranks;
 use std::collections::{BTreeMap, HashMap};
@@ -56,6 +58,16 @@ pub struct RegionalMobilityEntry {
     pub p_bottom_to_top: f64,
 }
 
+/// Single bin along the Chetty et al. (2014) binned percentile rank-rank curve.
+#[derive(Clone, Debug)]
+pub struct RankBinPoint {
+    pub bin_index: usize,
+    pub n_obs: usize,
+    pub mean_parent_rank: f64,
+    pub mean_child_rank: f64,
+    pub se_child_rank: f64,
+}
+
 /// Fast weighted bivariate OLS `y = a + b*x + e` returning `(a, b, r2, v00, v01, v11)`
 /// using ARM64+NEON single-pass `weighted_rank_stats` + HC1 or CR1 cluster sandwich SEs.
 fn bivariate_wls(
@@ -92,12 +104,10 @@ fn bivariate_wls(
         0.0
     };
 
-    // Bread B = (X' W X)^{-1} = inv_det * [[swxx, -swx], [-swx, sw]]
     let b00 = swxx * inv_det;
     let b01 = -swx * inv_det;
     let b11 = sw * inv_det;
 
-    // Meat M (HC1 or Cluster CR1).
     let (m00, m01, m11, scale) = match clusters {
         None => {
             let mut m00 = 0.0;
@@ -144,7 +154,6 @@ fn bivariate_wls(
         }
     };
 
-    // Sandwich V = scale * B * M * B (exact 2x2 closed form).
     let bm00 = b00 * m00 + b01 * m01;
     let bm01 = b00 * m01 + b01 * m11;
     let bm10 = b01 * m00 + b11 * m01;
@@ -189,34 +198,13 @@ pub fn transition_matrix_from_ranks(
     mat
 }
 
-/// Runs the full Chetty et al. (2014) intergenerational mobility suite.
-/// `n_quantiles` is typically `5` (quintile transition matrix) or `10` (decile).
-pub fn intergenerational_mobility(
+fn compute_ige(
     parent_income: &[f64],
     child_income: &[f64],
     w: &[f64],
     clusters: Option<&[u64]>,
-    n_quantiles: usize,
-) -> Result<MobilityReport, String> {
+) -> (f64, f64, usize) {
     let n = parent_income.len();
-    if n < 3 || child_income.len() != n || w.len() != n {
-        return Err("parent_income, child_income, and w must have matching length >= 3".into());
-    }
-    let parent_ranks = weighted_mid_ranks(parent_income, w, 100.0);
-    let child_ranks = weighted_mid_ranks(child_income, w, 100.0);
-    let total_weight: f64 = w.iter().sum();
-
-    let (alpha, beta, r_squared, v00, v01, v11) =
-        bivariate_wls(&parent_ranks, &child_ranks, w, clusters)?;
-    let alpha_se = v00.max(0.0).sqrt();
-    let beta_se = v11.max(0.0).sqrt();
-
-    let r_25 = alpha + 25.0 * beta;
-    let r_25_se = (v00 + 50.0 * v01 + 625.0 * v11).max(0.0).sqrt();
-    let r_75 = alpha + 75.0 * beta;
-    let r_75_se = (v00 + 150.0 * v01 + 5625.0 * v11).max(0.0).sqrt();
-
-    // Intergenerational Elasticity (IGE) on strictly positive income pairs.
     let mut lx = Vec::with_capacity(n);
     let mut ly = Vec::with_capacity(n);
     let mut lw = Vec::with_capacity(n);
@@ -240,6 +228,50 @@ pub fn intergenerational_mobility(
     } else {
         (f64::NAN, f64::NAN)
     };
+    (ige, ige_se, ige_n_obs)
+}
+
+/// Runs the full Chetty et al. (2014) intergenerational mobility suite.
+/// Parallelizes parent ranking, child ranking, and IGE estimation concurrently via
+/// `std::thread::scope` for `n >= 16,384`.
+pub fn intergenerational_mobility(
+    parent_income: &[f64],
+    child_income: &[f64],
+    w: &[f64],
+    clusters: Option<&[u64]>,
+    n_quantiles: usize,
+) -> Result<MobilityReport, String> {
+    let n = parent_income.len();
+    if n < 3 || child_income.len() != n || w.len() != n {
+        return Err("parent_income, child_income, and w must have matching length >= 3".into());
+    }
+
+    let (parent_ranks, child_ranks, (ige, ige_se, ige_n_obs)) = if n >= 16_384 {
+        std::thread::scope(|s| {
+            let hp = s.spawn(|| weighted_mid_ranks(parent_income, w, 100.0));
+            let hc = s.spawn(|| weighted_mid_ranks(child_income, w, 100.0));
+            let hi = s.spawn(|| compute_ige(parent_income, child_income, w, clusters));
+            (hp.join().unwrap(), hc.join().unwrap(), hi.join().unwrap())
+        })
+    } else {
+        (
+            weighted_mid_ranks(parent_income, w, 100.0),
+            weighted_mid_ranks(child_income, w, 100.0),
+            compute_ige(parent_income, child_income, w, clusters),
+        )
+    };
+
+    let total_weight: f64 = w.iter().sum();
+
+    let (alpha, beta, r_squared, v00, v01, v11) =
+        bivariate_wls(&parent_ranks, &child_ranks, w, clusters)?;
+    let alpha_se = v00.max(0.0).sqrt();
+    let beta_se = v11.max(0.0).sqrt();
+
+    let r_25 = alpha + 25.0 * beta;
+    let r_25_se = (v00 + 50.0 * v01 + 625.0 * v11).max(0.0).sqrt();
+    let r_75 = alpha + 75.0 * beta;
+    let r_75_se = (v00 + 150.0 * v01 + 5625.0 * v11).max(0.0).sqrt();
 
     let q = n_quantiles.max(2);
     let transition_matrix = transition_matrix_from_ranks(&parent_ranks, &child_ranks, w, q);
@@ -272,6 +304,91 @@ pub fn intergenerational_mobility(
     })
 }
 
+/// Computes a nonparametric binned rank-rank curve (e.g. `n_bins = 20` ventiles or `100`
+/// percentiles) showing mean child rank and SE within each parent percentile bin.
+pub fn rank_rank_curve(
+    parent_income: &[f64],
+    child_income: &[f64],
+    w: &[f64],
+    n_bins: usize,
+) -> Result<Vec<RankBinPoint>, String> {
+    let n = parent_income.len();
+    if n < 3 || child_income.len() != n || w.len() != n {
+        return Err("mismatched array lengths in rank_rank_curve".into());
+    }
+    let b_cnt = n_bins.clamp(2, 100);
+    let pr = weighted_mid_ranks(parent_income, w, 100.0);
+    let cr = weighted_mid_ranks(child_income, w, 100.0);
+    let scale = (b_cnt as f64) / 100.0;
+
+    let mut cnt = vec![0usize; b_cnt];
+    let mut sw = vec![0.0; b_cnt];
+    let mut sw2 = vec![0.0; b_cnt];
+    let mut swp = vec![0.0; b_cnt];
+    let mut swc = vec![0.0; b_cnt];
+    let mut swc2 = vec![0.0; b_cnt];
+
+    for i in 0..n {
+        let b = ((pr[i] * scale).floor() as isize).clamp(0, (b_cnt - 1) as isize) as usize;
+        let wi = w[i];
+        cnt[b] += 1;
+        sw[b] += wi;
+        sw2[b] += wi * wi;
+        swp[b] += wi * pr[i];
+        swc[b] += wi * cr[i];
+        swc2[b] += wi * cr[i] * cr[i];
+    }
+
+    let mut out = Vec::with_capacity(b_cnt);
+    for b in 0..b_cnt {
+        if cnt[b] == 0 || sw[b] <= 0.0 {
+            continue;
+        }
+        let mp = swp[b] / sw[b];
+        let mc = swc[b] / sw[b];
+        let var_c = (swc2[b] / sw[b] - mc * mc).max(0.0);
+        let n_eff = (sw[b] * sw[b]) / sw2[b].max(1e-18);
+        let se = if n_eff > 1.0 {
+            (var_c / (n_eff - 1.0)).sqrt()
+        } else {
+            0.0
+        };
+        out.push(RankBinPoint {
+            bin_index: b,
+            n_obs: cnt[b],
+            mean_parent_rank: mp,
+            mean_child_rank: mc,
+            se_child_rank: se,
+        });
+    }
+    Ok(out)
+}
+
+/// Conditional rank-rank regression `child_rank = alpha + beta * parent_rank + gamma' X + e`
+/// using national weighted mid-ranks and full `VcovType` inference (HC0–HC3 / CR1 / CR3).
+pub fn conditional_mobility(
+    parent_income: &[f64],
+    child_income: &[f64],
+    controls: &ColMatrix,
+    w: &[f64],
+    vcov_type: VcovType<'_>,
+) -> Result<WlsResult, String> {
+    let n = parent_income.len();
+    if n < 3 || child_income.len() != n || controls.nrows != n || w.len() != n {
+        return Err("mismatched dimensions in conditional_mobility".into());
+    }
+    let pr = weighted_mid_ranks(parent_income, w, 100.0);
+    let cr = weighted_mid_ranks(child_income, w, 100.0);
+    let mut cols = Vec::with_capacity(controls.ncols() + 2);
+    cols.push(vec![1.0; n]);
+    cols.push(pr);
+    for c in &controls.cols {
+        cols.push(c.clone());
+    }
+    let x_mat = ColMatrix::from_cols(cols);
+    wls_fit(&x_mat, &cr, w, vcov_type, 0)
+}
+
 /// Computes regional / Commuting-Zone mobility profiles using **national** parent and child
 /// percentile ranks (exact Chetty et al. 2014 / Opportunity Insights methodology).
 pub fn regional_mobility(
@@ -284,8 +401,18 @@ pub fn regional_mobility(
     if n < 3 || child_income.len() != n || w.len() != n || region_ids.len() != n {
         return Err("mismatched array lengths in regional_mobility".into());
     }
-    let nat_parent_ranks = weighted_mid_ranks(parent_income, w, 100.0);
-    let nat_child_ranks = weighted_mid_ranks(child_income, w, 100.0);
+    let (nat_parent_ranks, nat_child_ranks) = if n >= 16_384 {
+        std::thread::scope(|s| {
+            let hp = s.spawn(|| weighted_mid_ranks(parent_income, w, 100.0));
+            let hc = s.spawn(|| weighted_mid_ranks(child_income, w, 100.0));
+            (hp.join().unwrap(), hc.join().unwrap())
+        })
+    } else {
+        (
+            weighted_mid_ranks(parent_income, w, 100.0),
+            weighted_mid_ranks(child_income, w, 100.0),
+        )
+    };
 
     let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, &rid) in region_ids.iter().enumerate() {

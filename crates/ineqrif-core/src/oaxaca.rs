@@ -1,8 +1,12 @@
 //! Kitagawa-Oaxaca-Blinder (KOB) twofold & threefold decompositions with Yun (2005)
-//! categorical dummy normalization, Jann (2008) stochastic-X analytical SEs, and
-//! paired/cluster bootstrap SEs.
+//! categorical dummy normalization, exact Jann (2008) / `suest` stochastic-X analytical SEs
+//! (including cross-equation covariance for Pooled/Neumark references), full HC0–HC3 / CR1 / CR3
+//! inference, zero-copy Gram reuse, and parallelized group & bootstrap execution.
 
-use crate::linalg::{ColMatrix, VcovType, invert_matrix, matmul, sandwich, weighted_gram_tiled, wls_fit};
+use crate::linalg::{
+    ColMatrix, VcovType, WlsResult, default_threads, matmul, sandwich, symmetric_pivoted_pinv,
+    weighted_gram_tiled, wls_fit,
+};
 use crate::rng::{Rng, two_sided_normal_pvalue};
 
 /// Reference coefficient vector specification for twofold KOB decomposition.
@@ -20,6 +24,18 @@ pub enum OaxacaReference {
     Neumark,
     /// Jann (2008): pooled WLS including a group A indicator (avoids omitted-variable bias)
     Pooled,
+}
+
+/// Variance-covariance mode for Oaxaca-Blinder WLS regressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OaxacaVcov {
+    Classical,
+    Hc0,
+    Hc1,
+    Hc2,
+    Hc3,
+    ClusterCr1,
+    ClusterCr3,
 }
 
 /// Categorical dummy block for Yun (2005) base-category-invariant normalization.
@@ -107,6 +123,7 @@ pub struct OaxacaConfig {
     pub categorical_groups: Vec<CategoricalGroup>,
     pub n_bootstrap: usize,
     pub bootstrap_seed: u64,
+    pub vcov: OaxacaVcov,
 }
 
 impl OaxacaConfig {
@@ -117,30 +134,25 @@ impl OaxacaConfig {
             categorical_groups: Vec::new(),
             n_bootstrap: 0,
             bootstrap_seed: 20261230,
+            vcov: OaxacaVcov::Hc1,
         }
     }
 }
 
 /// Computes weighted sample mean vector `x_bar` and its stochastic sampling covariance matrix
 /// `V(x_bar)` for a column-major matrix `x` (including constant intercept column at index 0),
-/// using ARM64+NEON `weighted_dot` with zero centered-matrix allocations.
-fn weighted_mean_and_vcov(x: &ColMatrix, w: &[f64]) -> (Vec<f64>, Vec<f64>, f64) {
+/// using L1-tiled NEON `weighted_gram_tiled` with zero centered-matrix allocations.
+fn weighted_mean_and_vcov(x: &ColMatrix, w: &[f64], gram_w: &[f64]) -> (Vec<f64>, Vec<f64>, f64) {
     let n = x.nrows;
     let p = x.ncols();
-    let total_w: f64 = w.iter().sum();
+    // Column 0 is all 1.0s, so gram_w[0 * p + j] == sum_i w_i x_{ij} and gram_w[0] == total_w!
+    let total_w = gram_w[0];
     let mut means = vec![0.0; p];
     means[0] = 1.0;
     for j in 1..p {
-        let mut s = 0.0;
-        let cj = &x.cols[j];
-        for i in 0..n {
-            s += w[i] * cj[i];
-        }
-        means[j] = s / total_w;
+        means[j] = gram_w[j] / total_w;
     }
 
-    // Survey-weighted covariance of the weighted sample mean via L1-tiled NEON weighted Gram:
-    // sum w_i^2 (x_j - m_j)(x_k - m_k) = G_jk - m_j * G_0k - m_k * G_0j + m_j * m_k * G_00
     let mut vcov = vec![0.0; p * p];
     let scale = if n > 1 {
         (n as f64 / (n - 1) as f64) / (total_w * total_w)
@@ -166,8 +178,6 @@ fn weighted_mean_and_vcov(x: &ColMatrix, w: &[f64]) -> (Vec<f64>, Vec<f64>, f64)
 /// Builds Yun (2005) linear transformation matrices:
 /// - `t_beta` (`p_out x p_in`): transforms beta (and V_beta via `T V T'`).
 /// - `t_mean` (`p_out x p_in`): transforms mean vector (and V_mean via `U V U'`).
-/// Note: column 0 is the intercept; `cat_groups` indices are 0-based into covariates
-/// (so shifted by +1 into the intercept-prepended matrix).
 fn build_yun_transforms(
     p_in: usize,
     cat_groups: &[CategoricalGroup],
@@ -177,7 +187,6 @@ fn build_yun_transforms(
     let mut t_beta = vec![0.0; p_out * p_in];
     let mut t_mean = vec![0.0; p_out * p_in];
 
-    // Identity block for existing columns.
     for j in 0..p_in {
         t_beta[j * p_in + j] = 1.0;
         t_mean[j * p_in + j] = 1.0;
@@ -188,21 +197,16 @@ fn build_yun_transforms(
         let inv_m = 1.0 / m_k;
         let base_row = p_in + idx;
 
-        // Intercept gains +(1/M_k) * sum_{j in S_k} beta_j
         for &raw_j in &grp.col_indices {
             let j = raw_j + 1;
             t_beta[0 * p_in + j] += inv_m;
-            // Each included dummy loses (1/M_k) * sum_{r in S_k} beta_r
             for &raw_r in &grp.col_indices {
                 let r = raw_r + 1;
                 t_beta[j * p_in + r] -= inv_m;
             }
-            // Omitted base category coefficient = -(1/M_k) * sum_{r in S_k} beta_r
             t_beta[base_row * p_in + j] -= inv_m;
-            // Omitted base category mean = 1 - sum_{j in S_k} x_bar_j
             t_mean[base_row * p_in + j] = -1.0;
         }
-        // Intercept column carries the constant 1 for base mean = 1*x_bar_0 - sum x_bar_j.
         t_mean[base_row * p_in + 0] = 1.0;
     }
 
@@ -223,7 +227,6 @@ fn mat_vec(a: &[f64], v: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 }
 
 fn transform_vcov(t: &[f64], v: &[f64], p_out: usize, p_in: usize) -> Vec<f64> {
-    // T (p_out x p_in) * V (p_in x p_in) * T' (p_in x p_out)
     let tv = matmul(t, v, p_out, p_in, p_in);
     let mut out = vec![0.0; p_out * p_out];
     for i in 0..p_out {
@@ -234,6 +237,22 @@ fn transform_vcov(t: &[f64], v: &[f64], p_out: usize, p_in: usize) -> Vec<f64> {
             }
             out[i * p_out + j] = s;
             out[j * p_out + i] = s;
+        }
+    }
+    out
+}
+
+/// Transform general (potentially asymmetric) covariance `Cov(a, b)` via `T Cov(a, b) T'`.
+fn transform_cross_cov(t: &[f64], c: &[f64], p_out: usize, p_in: usize) -> Vec<f64> {
+    let tc = matmul(t, c, p_out, p_in, p_in);
+    let mut out = vec![0.0; p_out * p_out];
+    for i in 0..p_out {
+        for j in 0..p_out {
+            let mut s = 0.0;
+            for m in 0..p_in {
+                s += tc[i * p_in + m] * t[j * p_in + m];
+            }
+            out[i * p_out + j] = s;
         }
     }
     out
@@ -276,9 +295,7 @@ pub fn oaxaca_blinder(
     let core = oaxaca_core(y, x, w, is_group_a, clusters, config)?;
 
     let bootstrap_se = if config.n_bootstrap > 0 {
-        let mut rng = Rng::from_seed(config.bootstrap_seed);
         let b_reps = config.n_bootstrap;
-        let mut samples = vec![[0.0f64; 6]; b_reps];
         let mut idx_a = Vec::new();
         let mut idx_b = Vec::new();
         for (i, &is_a) in is_group_a.iter().enumerate() {
@@ -293,14 +310,16 @@ pub fn oaxaca_blinder(
         let mut boot_cfg = config.clone();
         boot_cfg.n_bootstrap = 0;
 
-        let mut by = vec![0.0; n];
-        let mut bw = vec![0.0; n];
-        let mut bgrp = vec![false; n];
-        let mut bidx = vec![0usize; n];
-        let mut ok_cnt = 0usize;
-
-        for _ in 0..b_reps {
-            // Stratified bootstrap preserving group sample sizes.
+        let n_threads = default_threads(b_reps * n, 32_768).min(b_reps);
+        let run_rep = |rep: usize| -> Option<[f64; 6]> {
+            let seed = config
+                .bootstrap_seed
+                .wrapping_add((rep as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut rng = Rng::from_seed(seed);
+            let mut by = vec![0.0; n];
+            let mut bw = vec![0.0; n];
+            let mut bgrp = vec![false; n];
+            let mut bidx = vec![0usize; n];
             for k in 0..na {
                 let src = idx_a[rng.gen_usize(na)];
                 bidx[k] = src;
@@ -316,23 +335,44 @@ pub fn oaxaca_blinder(
                 bgrp[na + k] = false;
             }
             let bx = x.subset_rows(&bidx);
-            if let Ok(r) = oaxaca_core(&by, &bx, &bw, &bgrp, None, &boot_cfg) {
-                samples[ok_cnt] = [
+            oaxaca_core(&by, &bx, &bw, &bgrp, None, &boot_cfg).ok().map(|r| {
+                [
                     r.total_gap.estimate,
                     r.explained.estimate,
                     r.unexplained.estimate,
                     r.endowments.estimate,
                     r.coefficients.estimate,
                     r.interaction.estimate,
-                ];
-                ok_cnt += 1;
-            }
-        }
+                ]
+            })
+        };
+
+        let samples: Vec<[f64; 6]> = if n_threads <= 1 {
+            (0..b_reps).filter_map(run_rep).collect()
+        } else {
+            let chunk = (b_reps + n_threads - 1) / n_threads;
+            let parts: Vec<Vec<[f64; 6]>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for t in 0..n_threads {
+                    let lo = t * chunk;
+                    let hi = ((t + 1) * chunk).min(b_reps);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let f = &run_rep;
+                    handles.push(s.spawn(move || (lo..hi).filter_map(f).collect::<Vec<_>>()));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            parts.into_iter().flatten().collect()
+        };
+
+        let ok_cnt = samples.len();
         if ok_cnt > 1 {
             let mut ses = [0.0; 6];
             for col in 0..6 {
-                let mean = samples[..ok_cnt].iter().map(|s| s[col]).sum::<f64>() / ok_cnt as f64;
-                let var = samples[..ok_cnt]
+                let mean = samples.iter().map(|s| s[col]).sum::<f64>() / ok_cnt as f64;
+                let var = samples
                     .iter()
                     .map(|s| {
                         let d = s[col] - mean;
@@ -356,6 +396,90 @@ pub fn oaxaca_blinder(
     })
 }
 
+fn make_vcov<'a>(kind: OaxacaVcov, cl: Option<&'a [u64]>) -> VcovType<'a> {
+    if let Some(c) = cl {
+        return match kind {
+            OaxacaVcov::ClusterCr3 => VcovType::ClusterCr3(c),
+            _ => VcovType::Cluster(c),
+        };
+    }
+    match kind {
+        OaxacaVcov::Classical => VcovType::Classical,
+        OaxacaVcov::Hc0 => VcovType::Hc0,
+        OaxacaVcov::Hc1 | OaxacaVcov::ClusterCr1 | OaxacaVcov::ClusterCr3 => VcovType::Hc1,
+        OaxacaVcov::Hc2 => VcovType::Hc2,
+        OaxacaVcov::Hc3 => VcovType::Hc3,
+    }
+}
+
+struct GroupFitBundle {
+    x_mat: ColMatrix,
+    y_vec: Vec<f64>,
+    w_vec: Vec<f64>,
+    gram: Vec<f64>,
+    rhs: Vec<f64>,
+    fit: WlsResult,
+    mean_x: Vec<f64>,
+    v_x: Vec<f64>,
+    total_w: f64,
+    mean_y: f64,
+    var_y: f64,
+}
+
+fn fit_group_bundle(
+    y: &[f64],
+    x: &ColMatrix,
+    w: &[f64],
+    idxs: &[usize],
+    clusters: Option<&[u64]>,
+    vcov_kind: OaxacaVcov,
+) -> Result<GroupFitBundle, String> {
+    let p_in = x.ncols() + 1;
+    let m = idxs.len();
+    let mut cols = Vec::with_capacity(p_in);
+    cols.push(vec![1.0; m]);
+    for c in &x.cols {
+        let mut sc = Vec::with_capacity(m);
+        for &i in idxs {
+            sc.push(c[i]);
+        }
+        cols.push(sc);
+    }
+    let x_mat = ColMatrix { nrows: m, cols };
+    let y_vec: Vec<f64> = idxs.iter().map(|&i| y[i]).collect();
+    let w_vec: Vec<f64> = idxs.iter().map(|&i| w[i]).collect();
+    let cl_sub: Option<Vec<u64>> = clusters.map(|c| idxs.iter().map(|&i| c[i]).collect());
+
+    let (gram, rhs) = weighted_gram_tiled(&x_mat, Some(&y_vec), &w_vec);
+    let fit = wls_fit(&x_mat, &y_vec, &w_vec, make_vcov(vcov_kind, cl_sub.as_deref()), 0)?;
+    let (mean_x, v_x, total_w) = weighted_mean_and_vcov(&x_mat, &w_vec, &gram);
+    let mean_y = rhs[0] / total_w;
+    let var_y = if m > 1 {
+        let s: f64 = y_vec
+            .iter()
+            .zip(&w_vec)
+            .map(|(&yi, &wi)| wi * wi * (yi - mean_y).powi(2))
+            .sum();
+        (m as f64 / (m - 1) as f64) * s / (total_w * total_w)
+    } else {
+        0.0
+    };
+
+    Ok(GroupFitBundle {
+        x_mat,
+        y_vec,
+        w_vec,
+        gram,
+        rhs,
+        fit,
+        mean_x,
+        v_x,
+        total_w,
+        mean_y,
+        var_y,
+    })
+}
+
 fn oaxaca_core(
     y: &[f64],
     x: &ColMatrix,
@@ -365,7 +489,7 @@ fn oaxaca_core(
     config: &OaxacaConfig,
 ) -> Result<OaxacaResult, String> {
     let p_cov = x.ncols();
-    let p_in = p_cov + 1; // with intercept
+    let p_in = p_cov + 1;
 
     let mut idx_a = Vec::new();
     let mut idx_b = Vec::new();
@@ -380,166 +504,141 @@ fn oaxaca_core(
         return Err("insufficient observations in group A or group B for WLS".into());
     }
 
-    // Build xa, xb directly from `x` with intercept prepended (avoids copying full `x_full`).
-    let build_sub_with_intercept = |idxs: &[usize]| -> ColMatrix {
-        let mut cols = Vec::with_capacity(p_in);
-        cols.push(vec![1.0; idxs.len()]);
-        for c in &x.cols {
-            let mut sc = Vec::with_capacity(idxs.len());
-            for &i in idxs {
-                sc.push(c[i]);
-            }
-            cols.push(sc);
-        }
-        ColMatrix {
-            nrows: idxs.len(),
-            cols,
-        }
-    };
-    let xa = build_sub_with_intercept(&idx_a);
-    let xb = build_sub_with_intercept(&idx_b);
-    let ya: Vec<f64> = idx_a.iter().map(|&i| y[i]).collect();
-    let yb: Vec<f64> = idx_b.iter().map(|&i| y[i]).collect();
-    let wa: Vec<f64> = idx_a.iter().map(|&i| w[i]).collect();
-    let wb: Vec<f64> = idx_b.iter().map(|&i| w[i]).collect();
-
-    let cl_a: Option<Vec<u64>> = clusters.map(|c| idx_a.iter().map(|&i| c[i]).collect());
-    let cl_b: Option<Vec<u64>> = clusters.map(|c| idx_b.iter().map(|&i| c[i]).collect());
-
-    let vtype_a = match &cl_a {
-        Some(c) => VcovType::Cluster(c),
-        None => VcovType::Hc1,
-    };
-    let vtype_b = match &cl_b {
-        Some(c) => VcovType::Cluster(c),
-        None => VcovType::Hc1,
-    };
-
-    let fit_a = wls_fit(&xa, &ya, &wa, vtype_a, 0)?;
-    let fit_b = wls_fit(&xb, &yb, &wb, vtype_b, 0)?;
-
-    let (mean_xa_raw, v_xa_raw, total_wa) = weighted_mean_and_vcov(&xa, &wa);
-    let (mean_xb_raw, v_xb_raw, total_wb) = weighted_mean_and_vcov(&xb, &wb);
-
-    let mean_y_a: f64 = ya.iter().zip(&wa).map(|(yi, wi)| yi * wi).sum::<f64>() / total_wa;
-    let mean_y_b: f64 = yb.iter().zip(&wb).map(|(yi, wi)| yi * wi).sum::<f64>() / total_wb;
-    let total_gap_est = mean_y_a - mean_y_b;
-
-    // Variance of sample means of Y_A and Y_B.
-    let var_ya = if idx_a.len() > 1 {
-        let s: f64 = ya
-            .iter()
-            .zip(&wa)
-            .map(|(&yi, &wi)| wi * wi * (yi - mean_y_a).powi(2))
-            .sum();
-        (idx_a.len() as f64 / (idx_a.len() - 1) as f64) * s / (total_wa * total_wa)
+    // Fit Group A and Group B simultaneously via std::thread::scope for large samples!
+    let (ga, gb) = if y.len() >= 16_384 {
+        std::thread::scope(|s| {
+            let ha = s.spawn(|| fit_group_bundle(y, x, w, &idx_a, clusters, config.vcov));
+            let hb = s.spawn(|| fit_group_bundle(y, x, w, &idx_b, clusters, config.vcov));
+            let ra = ha.join().unwrap()?;
+            let rb = hb.join().unwrap()?;
+            Ok::<_, String>((ra, rb))
+        })?
     } else {
-        0.0
+        (
+            fit_group_bundle(y, x, w, &idx_a, clusters, config.vcov)?,
+            fit_group_bundle(y, x, w, &idx_b, clusters, config.vcov)?,
+        )
     };
-    let var_yb = if idx_b.len() > 1 {
-        let s: f64 = yb
-            .iter()
-            .zip(&wb)
-            .map(|(&yi, &wi)| wi * wi * (yi - mean_y_b).powi(2))
-            .sum();
-        (idx_b.len() as f64 / (idx_b.len() - 1) as f64) * s / (total_wb * total_wb)
-    } else {
-        0.0
-    };
-    let total_gap = DecompTerm::from_est_se(total_gap_est, (var_ya + var_yb).sqrt());
 
-    // Reference coefficient vector beta* and its covariance V(beta*) in raw (p_in) coordinates.
-    let (beta_ref_raw, v_ref_raw, lin_weight_a): (Vec<f64>, Vec<f64>, Option<f64>) =
-        match config.reference {
-            OaxacaReference::GroupA => (fit_a.beta.clone(), fit_a.vcov.clone(), Some(1.0)),
-            OaxacaReference::GroupB => (fit_b.beta.clone(), fit_b.vcov.clone(), Some(0.0)),
-            OaxacaReference::Reimers => {
-                let w0 = 0.5;
-                let b: Vec<f64> = (0..p_in)
-                    .map(|j| w0 * fit_a.beta[j] + (1.0 - w0) * fit_b.beta[j])
-                    .collect();
-                let v: Vec<f64> = (0..p_in * p_in)
-                    .map(|k| w0 * w0 * fit_a.vcov[k] + (1.0 - w0).powi(2) * fit_b.vcov[k])
-                    .collect();
-                (b, v, Some(w0))
-            }
-            OaxacaReference::Cotton => {
-                let w0 = total_wa / (total_wa + total_wb);
-                let b: Vec<f64> = (0..p_in)
-                    .map(|j| w0 * fit_a.beta[j] + (1.0 - w0) * fit_b.beta[j])
-                    .collect();
-                let v: Vec<f64> = (0..p_in * p_in)
-                    .map(|k| w0 * w0 * fit_a.vcov[k] + (1.0 - w0).powi(2) * fit_b.vcov[k])
-                    .collect();
-                (b, v, Some(w0))
-            }
-            OaxacaReference::Neumark => {
-                if clusters.is_some() {
-                    let x_full = x.with_intercept();
-                    let fit_p = wls_fit(&x_full, y, w, VcovType::Cluster(clusters.unwrap()), 0)?;
-                    (fit_p.beta, fit_p.vcov, None)
-                } else {
-                    // Exact Gram reuse from xa & xb (zero full-matrix copy!).
-                    let (b, v) = pooled_hc1_from_groups(&xa, &ya, &wa, &xb, &yb, &wb, false)?;
-                    (b, v, None)
-                }
-            }
-            OaxacaReference::Pooled => {
-                if clusters.is_some() {
-                    let mut cols = x.with_intercept().cols;
+    let total_gap_est = ga.mean_y - gb.mean_y;
+    let total_gap = DecompTerm::from_est_se(total_gap_est, (ga.var_y + gb.var_y).sqrt());
+
+    // Reference coefficient vector beta*, V(beta*), and exact cross-covariances
+    // Cov(beta_A, beta*) and Cov(beta_B, beta*) for Jann (2008) / suest exact unexplained SE!
+    let (beta_ref_raw, v_ref_raw, cov_a_ref_raw, cov_b_ref_raw, lin_weight_a): (
+        Vec<f64>,
+        Vec<f64>,
+        Option<Vec<f64>>,
+        Option<Vec<f64>>,
+        Option<f64>,
+    ) = match config.reference {
+        OaxacaReference::GroupA => (ga.fit.beta.clone(), ga.fit.vcov.clone(), None, None, Some(1.0)),
+        OaxacaReference::GroupB => (gb.fit.beta.clone(), gb.fit.vcov.clone(), None, None, Some(0.0)),
+        OaxacaReference::Reimers => {
+            let w0 = 0.5;
+            let b: Vec<f64> = (0..p_in)
+                .map(|j| w0 * ga.fit.beta[j] + (1.0 - w0) * gb.fit.beta[j])
+                .collect();
+            let v: Vec<f64> = (0..p_in * p_in)
+                .map(|k| w0 * w0 * ga.fit.vcov[k] + (1.0 - w0).powi(2) * gb.fit.vcov[k])
+                .collect();
+            (b, v, None, None, Some(w0))
+        }
+        OaxacaReference::Cotton => {
+            let w0 = ga.total_w / (ga.total_w + gb.total_w);
+            let b: Vec<f64> = (0..p_in)
+                .map(|j| w0 * ga.fit.beta[j] + (1.0 - w0) * gb.fit.beta[j])
+                .collect();
+            let v: Vec<f64> = (0..p_in * p_in)
+                .map(|k| w0 * w0 * ga.fit.vcov[k] + (1.0 - w0).powi(2) * gb.fit.vcov[k])
+                .collect();
+            (b, v, None, None, Some(w0))
+        }
+        OaxacaReference::Neumark | OaxacaReference::Pooled => {
+            let inc_grp = matches!(config.reference, OaxacaReference::Pooled);
+            if clusters.is_some() || matches!(config.vcov, OaxacaVcov::Hc2 | OaxacaVcov::Hc3 | OaxacaVcov::Classical) {
+                let mut cols = x.with_intercept().cols;
+                if inc_grp {
                     cols.push(is_group_a.iter().map(|&g| if g { 1.0 } else { 0.0 }).collect());
-                    let x_pool = ColMatrix::from_cols(cols);
-                    let fit_p = wls_fit(&x_pool, y, w, VcovType::Cluster(clusters.unwrap()), 0)?;
-                    let p_pool = p_in + 1;
-                    let mut v_sub = vec![0.0; p_in * p_in];
-                    for i in 0..p_in {
-                        for j in 0..p_in {
-                            v_sub[i * p_in + j] = fit_p.vcov[i * p_pool + j];
-                        }
-                    }
-                    (fit_p.beta[..p_in].to_vec(), v_sub, None)
-                } else {
-                    let (b, v) = pooled_hc1_from_groups(&xa, &ya, &wa, &xb, &yb, &wb, true)?;
-                    (b, v, None)
                 }
+                let x_pool = ColMatrix::from_cols(cols);
+                let fit_p = wls_fit(&x_pool, y, w, make_vcov(config.vcov, clusters), 0)?;
+                let p_pool = x_pool.ncols();
+                let mut v_sub = vec![0.0; p_in * p_in];
+                for i in 0..p_in {
+                    for j in 0..p_in {
+                        v_sub[i * p_in + j] = fit_p.vcov[i * p_pool + j];
+                    }
+                }
+                (fit_p.beta[..p_in].to_vec(), v_sub, None, None, None)
+            } else {
+                // Zero-copy Gram reuse from Group A & Group B + exact suest cross-equation covariances!
+                let (b, v, cov_ar, cov_br) = pooled_hc_from_bundles(
+                    &ga,
+                    &gb,
+                    inc_grp,
+                    !matches!(config.vcov, OaxacaVcov::Hc0),
+                )?;
+                (b, v, Some(cov_ar), Some(cov_br), None)
             }
-        };
+        }
+    };
 
-    // Apply Yun (2005) categorical normalization if categorical groups are configured.
+    // Apply Yun (2005) categorical normalization if configured.
     let yun_normalized = !config.categorical_groups.is_empty();
-    let (p, beta_a, beta_b, beta_ref, v_ba, v_bb, v_bref, mean_xa, mean_xb, v_xa, v_xb) =
-        if yun_normalized {
-            let (p_out, t_beta, t_mean) = build_yun_transforms(p_in, &config.categorical_groups);
-            (
-                p_out,
-                mat_vec(&t_beta, &fit_a.beta, p_out, p_in),
-                mat_vec(&t_beta, &fit_b.beta, p_out, p_in),
-                mat_vec(&t_beta, &beta_ref_raw, p_out, p_in),
-                transform_vcov(&t_beta, &fit_a.vcov, p_out, p_in),
-                transform_vcov(&t_beta, &fit_b.vcov, p_out, p_in),
-                transform_vcov(&t_beta, &v_ref_raw, p_out, p_in),
-                mat_vec(&t_mean, &mean_xa_raw, p_out, p_in),
-                mat_vec(&t_mean, &mean_xb_raw, p_out, p_in),
-                transform_vcov(&t_mean, &v_xa_raw, p_out, p_in),
-                transform_vcov(&t_mean, &v_xb_raw, p_out, p_in),
-            )
-        } else {
-            (
-                p_in,
-                fit_a.beta,
-                fit_b.beta,
-                beta_ref_raw,
-                fit_a.vcov,
-                fit_b.vcov,
-                v_ref_raw,
-                mean_xa_raw,
-                mean_xb_raw,
-                v_xa_raw,
-                v_xb_raw,
-            )
-        };
+    let (
+        p,
+        beta_a,
+        beta_b,
+        beta_ref,
+        v_ba,
+        v_bb,
+        v_bref,
+        cov_a_ref,
+        cov_b_ref,
+        mean_xa,
+        mean_xb,
+        v_xa,
+        v_xb,
+    ) = if yun_normalized {
+        let (p_out, t_beta, t_mean) = build_yun_transforms(p_in, &config.categorical_groups);
+        (
+            p_out,
+            mat_vec(&t_beta, &ga.fit.beta, p_out, p_in),
+            mat_vec(&t_beta, &gb.fit.beta, p_out, p_in),
+            mat_vec(&t_beta, &beta_ref_raw, p_out, p_in),
+            transform_vcov(&t_beta, &ga.fit.vcov, p_out, p_in),
+            transform_vcov(&t_beta, &gb.fit.vcov, p_out, p_in),
+            transform_vcov(&t_beta, &v_ref_raw, p_out, p_in),
+            cov_a_ref_raw
+                .as_ref()
+                .map(|c| transform_cross_cov(&t_beta, c, p_out, p_in)),
+            cov_b_ref_raw
+                .as_ref()
+                .map(|c| transform_cross_cov(&t_beta, c, p_out, p_in)),
+            mat_vec(&t_mean, &ga.mean_x, p_out, p_in),
+            mat_vec(&t_mean, &gb.mean_x, p_out, p_in),
+            transform_vcov(&t_mean, &ga.v_x, p_out, p_in),
+            transform_vcov(&t_mean, &gb.v_x, p_out, p_in),
+        )
+    } else {
+        (
+            p_in,
+            ga.fit.beta,
+            gb.fit.beta,
+            beta_ref_raw,
+            ga.fit.vcov,
+            gb.fit.vcov,
+            v_ref_raw,
+            cov_a_ref_raw,
+            cov_b_ref_raw,
+            ga.mean_x,
+            gb.mean_x,
+            ga.v_x,
+            gb.v_x,
+        )
+    };
 
-    // Differences & combined covariances.
     let dx: Vec<f64> = (0..p).map(|j| mean_xa[j] - mean_xb[j]).collect();
     let db: Vec<f64> = (0..p).map(|j| beta_a[j] - beta_b[j]).collect();
     let v_dx: Vec<f64> = (0..p * p).map(|k| v_xa[k] + v_xb[k]).collect();
@@ -564,9 +663,36 @@ fn oaxaca_core(
 
     let exp_se = bilinear_var(&dx, &v_dx, &beta_ref, &v_bref, p).sqrt();
 
-    // For linear weight beta* = w0*beta_A + (1-w0)*beta_B:
-    // U = ((1-w0)*X_A + w0*X_B)' * (beta_A - beta_B). Exact variance via bilinear_var!
-    // For pooled/Neumark beta*, use Jann (2008) block approximation summing independent components.
+    let (v_a_diff, v_b_diff, cov_ab_diff) = if let (Some(car), Some(cbr)) = (&cov_a_ref, &cov_b_ref) {
+        // Exact suest covariances:
+        // V(beta_A - beta*) = V_A + V* - Cov(A,*) - Cov(A,*)'
+        // V(beta* - beta_B) = V* + V_B - Cov(B,*) - Cov(B,*)'
+        // Cov(beta_A - beta*, beta* - beta_B) = Cov(A,*) + Cov(B,*)' - V*
+        let mut vad = vec![0.0; p * p];
+        let mut vbd = vec![0.0; p * p];
+        let mut cab = vec![0.0; p * p];
+        for i in 0..p {
+            for j in 0..p {
+                let ij = i * p + j;
+                let ji = j * p + i;
+                vad[ij] = v_ba[ij] + v_bref[ij] - car[ij] - car[ji];
+                vbd[ij] = v_bb[ij] + v_bref[ij] - cbr[ij] - cbr[ji];
+                cab[ij] = car[ij] + cbr[ji] - v_bref[ij];
+            }
+        }
+        (vad, vbd, Some(cab))
+    } else {
+        let s_a = ga.total_w / (ga.total_w + gb.total_w);
+        let s_b = 1.0 - s_a;
+        let vad: Vec<f64> = (0..p * p)
+            .map(|k| v_ba[k] + (1.0 - 2.0 * s_a) * v_bref[k])
+            .collect();
+        let vbd: Vec<f64> = (0..p * p)
+            .map(|k| v_bb[k] + (1.0 - 2.0 * s_b) * v_bref[k])
+            .collect();
+        (vad, vbd, None)
+    };
+
     let unexp_se = if let Some(w0) = lin_weight_a {
         let x_bar_w: Vec<f64> = (0..p)
             .map(|j| (1.0 - w0) * mean_xa[j] + w0 * mean_xb[j])
@@ -576,23 +702,22 @@ fn oaxaca_core(
             .collect();
         bilinear_var(&x_bar_w, &v_xw, &db, &v_db, p).sqrt()
     } else {
-        // Unexplained = X_A' (beta_A - beta*) + X_B' (beta* - beta_B)
-        // Approximate V(beta_A - beta*) ~ V(beta_A) + V(beta*) - 2*s_A*V(beta*)
-        // Exact conservative Jann pooled delta-method variance:
-        let s_a = total_wa / (total_wa + total_wb);
-        let s_b = 1.0 - s_a;
-        let v_a_diff: Vec<f64> = (0..p * p)
-            .map(|k| (v_ba[k] + (1.0 - 2.0 * s_a) * v_bref[k]).max(if k % (p + 1) == 0 { 0.0 } else { f64::NEG_INFINITY }))
-            .collect();
-        let v_b_diff: Vec<f64> = (0..p * p)
-            .map(|k| (v_bb[k] + (1.0 - 2.0 * s_b) * v_bref[k]).max(if k % (p + 1) == 0 { 0.0 } else { f64::NEG_INFINITY }))
-            .collect();
         let v1 = bilinear_var(&mean_xa, &v_xa, &da_ref, &v_a_diff, p);
         let v2 = bilinear_var(&mean_xb, &v_xb, &dref_b, &v_b_diff, p);
-        (v1 + v2).sqrt()
+        let cross = if let Some(cab) = &cov_ab_diff {
+            let mut c = 0.0;
+            for i in 0..p {
+                for j in 0..p {
+                    c += mean_xa[i] * cab[i * p + j] * mean_xb[j];
+                }
+            }
+            2.0 * c
+        } else {
+            0.0
+        };
+        (v1 + v2 + cross).max(0.0).sqrt()
     };
 
-    // Build variable names list.
     let mut names = Vec::with_capacity(p);
     names.push("(intercept)".to_string());
     for j in 0..p_cov {
@@ -606,14 +731,12 @@ fn oaxaca_core(
         names.push(format!("{}:{}", grp.name, grp.base_name));
     }
 
-    // Variable-by-variable detail terms with exact 1D stochastic-X analytical SEs.
     let mut detail = Vec::with_capacity(p);
     for j in 0..p {
         let diag = j * p + j;
         let v_dx_j = v_dx[diag];
         let v_xa_j = v_xa[diag];
         let v_xb_j = v_xb[diag];
-        let v_ba_j = v_ba[diag];
         let v_bb_j = v_bb[diag];
         let v_db_j = v_db[diag];
         let v_bref_j = v_bref[diag];
@@ -646,13 +769,14 @@ fn oaxaca_core(
                 .max(0.0)
                 .sqrt()
         } else {
-            let s_a = total_wa / (total_wa + total_wb);
-            let s_b = 1.0 - s_a;
-            let va_d = (v_ba_j + (1.0 - 2.0 * s_a) * v_bref_j).max(0.0);
-            let vb_d = (v_bb_j + (1.0 - 2.0 * s_b) * v_bref_j).max(0.0);
+            let va_d = v_a_diff[diag].max(0.0);
+            let vb_d = v_b_diff[diag].max(0.0);
             let v1 = mean_xa[j].powi(2) * va_d + da_ref[j].powi(2) * v_xa_j + v_xa_j * va_d;
             let v2 = mean_xb[j].powi(2) * vb_d + dref_b[j].powi(2) * v_xb_j + v_xb_j * vb_d;
-            (v1 + v2).max(0.0).sqrt()
+            let cross = cov_ab_diff
+                .as_ref()
+                .map_or(0.0, |cab| 2.0 * mean_xa[j] * mean_xb[j] * cab[diag]);
+            (v1 + v2 + cross).max(0.0).sqrt()
         };
 
         detail.push(OaxacaDetailTerm {
@@ -673,10 +797,10 @@ fn oaxaca_core(
     Ok(OaxacaResult {
         n_a: idx_a.len(),
         n_b: idx_b.len(),
-        weight_a: total_wa,
-        weight_b: total_wb,
-        mean_y_a,
-        mean_y_b,
+        weight_a: ga.total_w,
+        weight_b: gb.total_w,
+        mean_y_a: ga.mean_y,
+        mean_y_b: gb.mean_y,
         total_gap,
         reference: config.reference,
         yun_normalized,
@@ -690,37 +814,32 @@ fn oaxaca_core(
     })
 }
 
-/// Zero-copy pooled WLS + HC1 covariance directly over pre-split `(xa, ya, wa)` and `(xb, yb, wb)`.
-/// When `include_group_indicator` is true (Jann 2008 Pooled), appends the implicit indicator `1_A`
-/// without allocating a pooled design matrix.
-fn pooled_hc1_from_groups(
-    xa: &ColMatrix,
-    ya: &[f64],
-    wa: &[f64],
-    xb: &ColMatrix,
-    yb: &[f64],
-    wb: &[f64],
+/// Zero-copy pooled WLS + HC0/HC1 covariance + exact `suest` cross-equation covariances
+/// `Cov(beta_A, beta*)` and `Cov(beta_B, beta*)` directly reusing `ga.gram` and `gb.gram`!
+#[allow(clippy::type_complexity)]
+fn pooled_hc_from_bundles(
+    ga: &GroupFitBundle,
+    gb: &GroupFitBundle,
     include_group_indicator: bool,
-) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let p_in = xa.ncols();
+    hc1_adjust: bool,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>), String> {
+    let p_in = ga.x_mat.ncols();
     let p = if include_group_indicator { p_in + 1 } else { p_in };
-    let na = xa.nrows;
-    let nb = xb.nrows;
+    let na = ga.x_mat.nrows;
+    let nb = gb.x_mat.nrows;
     let n_tot = na + nb;
 
-    let (ga, ra) = weighted_gram_tiled(xa, Some(ya), wa);
-    let (gb, rb) = weighted_gram_tiled(xb, Some(yb), wb);
     let mut xtx = vec![0.0; p * p];
     let mut xty = vec![0.0; p];
 
     for j in 0..p_in {
-        xty[j] = ra[j] + rb[j];
+        xty[j] = ga.rhs[j] + gb.rhs[j];
         if include_group_indicator && j == 0 {
-            xty[p_in] = ra[0];
+            xty[p_in] = ga.rhs[0];
         }
         for k in j..p_in {
-            let va = ga[j * p_in + k];
-            let v = va + gb[j * p_in + k];
+            let va = ga.gram[j * p_in + k];
+            let v = va + gb.gram[j * p_in + k];
             xtx[j * p + k] = v;
             xtx[k * p + j] = v;
             if include_group_indicator && j == 0 {
@@ -733,7 +852,10 @@ fn pooled_hc1_from_groups(
         }
     }
 
-    let xtx_inv = invert_matrix(&xtx, p)?;
+    let (xtx_inv, rank, _) = symmetric_pivoted_pinv(&xtx, p, 1e-11);
+    if rank == 0 {
+        return Err("pooled Oaxaca Gram matrix is rank 0".into());
+    }
     let mut beta = vec![0.0; p];
     for j in 0..p {
         let mut s = 0.0;
@@ -743,29 +865,38 @@ fn pooled_hc1_from_groups(
         beta[j] = s;
     }
 
-    // Residuals & HC1 weights on A and B.
-    let mut ea2 = vec![0.0; na];
     let g_shift = if include_group_indicator { beta[p_in] } else { 0.0 };
-    for i in 0..na {
-        let mut pred = g_shift;
-        for j in 0..p_in {
-            pred += beta[j] * xa.cols[j][i];
-        }
-        let we = wa[i] * (ya[i] - pred);
-        ea2[i] = we * we;
-    }
-    let mut eb2 = vec![0.0; nb];
-    for i in 0..nb {
-        let mut pred = 0.0;
-        for j in 0..p_in {
-            pred += beta[j] * xb.cols[j][i];
-        }
-        let we = wb[i] * (yb[i] - pred);
-        eb2[i] = we * we;
-    }
 
-    let (ma_mat, _) = weighted_gram_tiled(xa, None, &ea2);
-    let (mb_mat, _) = weighted_gram_tiled(xb, None, &eb2);
+    // Compute pooled residuals & HC meats + cross-equation meats (w^2 * e_A * e_P) in parallel on A & B.
+    let compute_group_meats = |bnd: &GroupFitBundle, shift: f64| -> (Vec<f64>, Vec<f64>) {
+        let m = bnd.x_mat.nrows;
+        let mut ep2 = vec![0.0; m];
+        let mut e_cross = vec![0.0; m];
+        for i in 0..m {
+            let mut pred = shift;
+            for j in 0..p_in {
+                pred += beta[j] * bnd.x_mat.cols[j][i];
+            }
+            let w_ep = bnd.w_vec[i] * (bnd.y_vec[i] - pred);
+            let w_eg = bnd.w_vec[i] * bnd.fit.residuals[i];
+            ep2[i] = w_ep * w_ep;
+            e_cross[i] = w_eg * w_ep;
+        }
+        let (m_p, _) = weighted_gram_tiled(&bnd.x_mat, None, &ep2);
+        let (m_c, _) = weighted_gram_tiled(&bnd.x_mat, None, &e_cross);
+        (m_p, m_c)
+    };
+
+    let ((ma_mat, ca_mat), (mb_mat, cb_mat)) = if n_tot >= 16_384 {
+        std::thread::scope(|s| {
+            let ha = s.spawn(|| compute_group_meats(ga, g_shift));
+            let hb = s.spawn(|| compute_group_meats(gb, 0.0));
+            (ha.join().unwrap(), hb.join().unwrap())
+        })
+    } else {
+        (compute_group_meats(ga, g_shift), compute_group_meats(gb, 0.0))
+    };
+
     let mut meat = vec![0.0; p * p];
     for j in 0..p_in {
         for k in j..p_in {
@@ -783,10 +914,14 @@ fn pooled_hc1_from_groups(
         }
     }
 
+    let scale_p = if hc1_adjust {
+        (n_tot as f64) / (n_tot.saturating_sub(rank).max(1) as f64)
+    } else {
+        1.0
+    };
     let mut vcov_full = sandwich(&xtx_inv, &meat, p);
-    let scale = (n_tot as f64) / ((n_tot - p).max(1) as f64);
     for v in &mut vcov_full {
-        *v *= scale;
+        *v *= scale_p;
     }
 
     let mut v_sub = vec![0.0; p_in * p_in];
@@ -795,5 +930,54 @@ fn pooled_hc1_from_groups(
             v_sub[i * p_in + j] = vcov_full[i * p + j];
         }
     }
-    Ok((beta[..p_in].to_vec(), v_sub))
+
+    // Exact cross-equation covariance:
+    // Cov(beta_A, beta*) = sqrt(scale_A * scale_P) * (X_A' W_A X_A)^{-1} * M_{A,P} * (X_P' W X_P)^{-1}_{*, 0..p_in}
+    // where M_{A,P} is p_in x p (column p_in equals column 0 of ca_mat for Group A, and 0 for Group B).
+    let mut inv_p_cols = vec![0.0; p * p_in];
+    for i in 0..p {
+        for j in 0..p_in {
+            inv_p_cols[i * p_in + j] = xtx_inv[i * p + j];
+        }
+    }
+
+    let mut m_ap = vec![0.0; p_in * p];
+    let mut m_bp = vec![0.0; p_in * p];
+    for i in 0..p_in {
+        for j in 0..p_in {
+            m_ap[i * p + j] = ca_mat[i * p_in + j];
+            m_bp[i * p + j] = cb_mat[i * p_in + j];
+        }
+        if include_group_indicator {
+            m_ap[i * p + p_in] = ca_mat[i * p_in + 0];
+            // Group B has 1_A == 0 so column p_in of m_bp is identically 0.
+        }
+    }
+
+    let scale_a = if hc1_adjust {
+        (na as f64) / (ga.fit.df_resid as f64)
+    } else {
+        1.0
+    };
+    let scale_b = if hc1_adjust {
+        (nb as f64) / (gb.fit.df_resid as f64)
+    } else {
+        1.0
+    };
+    let sc_ap = (scale_a * scale_p).sqrt();
+    let sc_bp = (scale_b * scale_p).sqrt();
+
+    let tmp_a = matmul(&ga.fit.xtx_inv, &m_ap, p_in, p_in, p);
+    let mut cov_a_ref = matmul(&tmp_a, &inv_p_cols, p_in, p, p_in);
+    for v in &mut cov_a_ref {
+        *v *= sc_ap;
+    }
+
+    let tmp_b = matmul(&gb.fit.xtx_inv, &m_bp, p_in, p_in, p);
+    let mut cov_b_ref = matmul(&tmp_b, &inv_p_cols, p_in, p, p_in);
+    for v in &mut cov_b_ref {
+        *v *= sc_bp;
+    }
+
+    Ok((beta[..p_in].to_vec(), v_sub, cov_a_ref, cov_b_ref))
 }

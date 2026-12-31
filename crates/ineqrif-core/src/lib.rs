@@ -16,24 +16,28 @@ pub mod sort;
 pub use binscatter::{BinEstimate, BinscatterConfig, BinscatterResult, PartitionScheme, binscatter};
 pub use hdfe::HdfeProjector;
 pub use inequality::{
-    AtkinsonDecomposition, GeDecomposition, InequalityReport, ParetoTail,
-    atkinson_subgroup_decomposition, ge_subgroup_decomposition, inequality_summary,
-    weighted_atkinson, weighted_ge, weighted_gini,
+    AtkinsonDecomposition, GeDecomposition, InequalityReport, ParetoTail, RedistributionReport,
+    atkinson_subgroup_decomposition, ge_subgroup_decomposition, ge01_subgroup_decompositions,
+    inequality_summary, kakwani_reynolds_smolensky, weighted_atkinson, weighted_ge, weighted_gini,
+    weighted_sgini,
 };
-pub use linalg::{ColMatrix, VcovType, WlsResult, weighted_logit_fit, wls_fit};
+pub use linalg::{
+    ColMatrix, VcovType, WlsResult, symmetric_pivoted_pinv, weighted_logit_fit, wls_fit,
+};
 pub use mobility::{
-    MobilityReport, RegionalMobilityEntry, intergenerational_mobility, regional_mobility,
+    MobilityReport, RankBinPoint, RegionalMobilityEntry, conditional_mobility,
+    intergenerational_mobility, rank_rank_curve, regional_mobility,
 };
 pub use oaxaca::{
     CategoricalGroup, DecompTerm, OaxacaConfig, OaxacaDetailTerm, OaxacaReference, OaxacaResult,
-    oaxaca_blinder,
+    OaxacaVcov, oaxaca_blinder,
 };
 pub use rif::{
     DensityKernel, DflOaxacaRifResult, RifRegressionResult, RifStat, RifVector, compute_rif,
-    dfl_oaxaca_rif, rif_hd_regression,
+    dfl_oaxaca_rif, rif_hd_regression, rif_hd_regression_multi, rif_hd_regression_with_options,
 };
 pub use segregation::{
-    HierarchicalTheilDecomp, SegregationReport, duncan_dissimilarity,
-    hierarchical_theil_decomposition, segregation_summary,
+    CarringtonTroskeResult, HierarchicalTheilDecomp, SegregationReport, carrington_troske_duncan,
+    duncan_dissimilarity, hierarchical_theil_decomposition, segregation_summary,
 };
 pub use simd::has_neon_asm;

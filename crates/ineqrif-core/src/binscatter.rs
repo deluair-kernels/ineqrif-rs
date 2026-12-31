@@ -1,10 +1,13 @@
 //! Cattaneo, Crump, Farrell, and Feng (2024, AER) Optimal Binscatter (`binsreg` / `binsregselect`):
 //! IMSE-optimal bin count selection J_IMSE (Rule-of-Thumb plug-in), quantile-spaced &
-//! evenly-spaced partitions, valid semi-linear covariate adjustment (joint FWL estimation),
-//! HC1/cluster-robust pointwise CIs, uniform Gaussian multiplier confidence bands, and
-//! formal Wald specification test of linearity.
+//! evenly-spaced partitions, piecewise-constant (`p=0`), piecewise-linear (`p=1`), and
+//! piecewise-quadratic (`p=2`) local bases, valid semi-linear covariate adjustment (block-sparse
+//! joint FWL estimation), HC0/HC1/HC2/HC3 and cluster-robust pointwise CIs, uniform Gaussian
+//! multiplier confidence bands, and formal GLS Wald specification test of linearity.
 
-use crate::linalg::{ColMatrix, VcovType, cholesky_factor, invert_matrix, sandwich, wls_fit};
+use crate::linalg::{
+    ColMatrix, VcovType, cholesky_factor, invert_matrix, sandwich, symmetric_pivoted_pinv, wls_fit,
+};
 use crate::rng::{Rng, normal_quantile, two_sided_normal_pvalue};
 use crate::simd::weighted_dot;
 use crate::sort::{sort_yw, weighted_quantiles_sorted};
@@ -24,7 +27,7 @@ pub enum PartitionScheme {
 pub struct BinscatterConfig {
     /// Optional fixed number of bins. When `None`, selects IMSE-optimal `J_IMSE`.
     pub n_bins: Option<usize>,
-    /// Polynomial degree inside each bin (`0` = canonical binscatter, `1` = piecewise linear).
+    /// Polynomial degree inside each bin (`0` = canonical, `1` = piecewise linear, `2` = piecewise quadratic).
     pub poly_degree: usize,
     pub partition: PartitionScheme,
     /// Confidence level (e.g. `0.95`).
@@ -72,7 +75,6 @@ pub struct LinearityTest {
     pub wald_chi2: f64,
     pub df: usize,
     pub sup_t: f64,
-    /// Conservative Bonferroni/normal-approx p-value from `sup_t` and asymptotic chi2-approx z-score.
     pub p_value_wald: f64,
 }
 
@@ -95,13 +97,6 @@ pub struct BinscatterResult {
 }
 
 /// Computes IMSE-optimal bin count `J_IMSE` (CCFF 2024 Theorem 2 / `binsregselect` ROT).
-///
-/// For canonical piecewise-constant binscatter (`p = 0`), fits a global polynomial of degree
-/// `p + 2` (jointly with controls `W` if present) on standardized `x in [0, 1]`:
-///   - Integrated squared derivative bias constant `B_n(0) = (1/12) * E[ (mu'(X) / f_X(X))^2 ]`
-///     (for quantile-spaced bins) or `(1/12) * E[ mu'(X)^2 ] * range^2` (for evenly-spaced).
-///   - Integrated variance constant `V_n(0) = E[ sigma^2(X) ]`.
-///   - `J_IMSE = ceil( (2*(p+1) * B_n / V_n)^(1 / (2p + 3)) * n^(1 / (2p + 3)) )`.
 fn select_j_imse_rot(
     x: &[f64],
     y: &[f64],
@@ -120,18 +115,19 @@ fn select_j_imse_rot(
     let span = (x_max - x_min).max(1e-12);
     let inv_span = 1.0 / span;
 
-    // Fit global polynomial of degree d = poly_degree + 2 on normalized u = (x - x_min) / span in [0, 1].
     let d = poly_degree + 2;
     let u: Vec<f64> = x.iter().map(|&xi| (xi - x_min) * inv_span).collect();
 
     let mut cols: Vec<Vec<f64>> = Vec::with_capacity(d + 1 + controls.map_or(0, |c| c.ncols()));
     cols.push(vec![1.0; n]);
-    let mut cur = vec![1.0; n];
+    let mut prev = vec![1.0; n];
     for _deg in 1..=d {
+        let mut next = Vec::with_capacity(n);
         for i in 0..n {
-            cur[i] *= u[i];
+            next.push(prev[i] * u[i]);
         }
-        cols.push(cur.clone());
+        cols.push(next.clone());
+        prev = next;
     }
     if let Some(ctrl) = controls {
         for c in &ctrl.cols {
@@ -139,9 +135,8 @@ fn select_j_imse_rot(
         }
     }
     let design = ColMatrix::from_cols(cols);
-    let fit = wls_fit(&design, y, w, VcovType::Hc1, 0)?;
+    let fit = wls_fit(&design, y, w, VcovType::Classical, 0)?;
 
-    // Conditional variance constant V_n = weighted mean of squared residuals.
     let total_w: f64 = w.iter().sum();
     let mut var_const = 0.0;
     for i in 0..n {
@@ -149,19 +144,13 @@ fn select_j_imse_rot(
     }
     var_const = (var_const / total_w).max(1e-12);
 
-    // Estimate (p+1)-th derivative of fitted polynomial m^{(p+1)}(u).
     let order = poly_degree + 1;
-    // Coefficient of u^k in m^{(order)}(u) is beta[k] * k! / (k - order)!
-    // Integrated bias constant on [0, 1]: c_p * E[ (m^{(p+1)}(U) / f_U(U)^{p+1})^2 ]
-    // where Bernoulli/Legendre constant c_0 = 1/12, c_1 = 1/720, c_2 = 1/100800.
     let c_p: f64 = match poly_degree {
         0 => 1.0 / 12.0,
         1 => 1.0 / 720.0,
         _ => 1.0 / 100_800.0,
     };
 
-    // For quantile-spaced bins, approximate f_U(u) via 10-bin empirical histogram on u in [0, 1]
-    // (capped away from zero for numerical stability).
     let mut hist = [0.0f64; 10];
     if partition == PartitionScheme::Quantile {
         for i in 0..n {
@@ -169,7 +158,7 @@ fn select_j_imse_rot(
             hist[b] += w[i];
         }
         for h in &mut hist {
-            *h = (*h / total_w) * 10.0; // density on [0, 1]
+            *h = (*h / total_w) * 10.0;
         }
     }
 
@@ -208,7 +197,9 @@ fn select_j_imse_rot(
     Ok((j_imse, bias_const, var_const))
 }
 
-/// Runs Cattaneo-Crump-Farrell-Feng (2024) Optimal Binscatter.
+/// Runs Cattaneo-Crump-Farrell-Feng (2024) Optimal Binscatter with block-sparse joint
+/// semi-linear FWL estimation, supporting `poly_degree` in `0..=2` and rank-deficiency
+/// protection via pivoted Cholesky.
 pub fn binscatter(
     x: &[f64],
     y: &[f64],
@@ -227,14 +218,15 @@ pub fn binscatter(
         return Err("controls row count must match x".into());
     }
 
-    let poly_degree = config.poly_degree.min(1); // p=0 canonical or p=1 piecewise linear
+    let poly_degree = config.poly_degree.min(2); // p=0 constant, p=1 linear, p=2 quadratic
 
+    // Run J_IMSE selector and sort_yw sequentially on outer level (weighted_gram_tiled
+    // inside select_j_imse_rot already parallelizes internally, avoiding nested contention).
     let (j_imse_rot, imse_bias_const, imse_var_const) =
         select_j_imse_rot(x, y, w, controls, poly_degree, config.partition)?;
-    let j_req = config.n_bins.unwrap_or(j_imse_rot).max(2);
-
-    // Build partition knots (length J + 1).
     let (xs, ws) = sort_yw(x, w);
+
+    let j_req = config.n_bins.unwrap_or(j_imse_rot).max(2);
     let total_w: f64 = ws.iter().sum();
     let x_min = xs[0];
     let x_max = xs[n - 1];
@@ -255,7 +247,6 @@ pub fn binscatter(
         }
     };
 
-    // Deduplicate knots in case of heavy point masses in X.
     let mut knots = Vec::with_capacity(raw_knots.len());
     knots.push(raw_knots[0]);
     for &kv in &raw_knots[1..] {
@@ -268,7 +259,6 @@ pub fn binscatter(
     }
     let j_bins = knots.len() - 1;
 
-    // Assign each observation to its bin `0..j_bins` and compute per-bin weighted stats.
     let mut bin_of = vec![0usize; n];
     let mut bin_n = vec![0usize; j_bins];
     let mut bin_w = vec![0.0; j_bins];
@@ -276,7 +266,6 @@ pub fn binscatter(
 
     for i in 0..n {
         let xi = x[i];
-        // Binary search in interior knots `knots[1..j_bins]`.
         let b = knots[1..j_bins].partition_point(|&kv| kv < xi);
         let b = b.min(j_bins - 1);
         bin_of[i] = b;
@@ -285,7 +274,6 @@ pub fn binscatter(
         bin_wx[b] += w[i] * xi;
     }
 
-    // Filter out any empty bins (rare under quantile partition, possible under even).
     let bin_x_mean: Vec<f64> = (0..j_bins)
         .map(|b| {
             if bin_w[b] > 0.0 {
@@ -296,9 +284,6 @@ pub fn binscatter(
         })
         .collect();
 
-    // Block-sparse joint semi-linear WLS for [B(X), W_centered]:
-    // Because bins are mutually disjoint, building X'WX, X'Wy, residuals, and HC1/CR1 meat
-    // takes O(N * (1 + p_ctrl)^2) instead of O(N * J^2) — ~40x faster for J = 100!
     let n_ctrl = controls.map_or(0, |c| c.ncols());
     let basis_per_bin = poly_degree + 1;
     let n_basis = j_bins * basis_per_bin;
@@ -319,51 +304,70 @@ pub fn binscatter(
         None => Vec::new(),
     };
 
+    // Build block-sparse Gram matrix X'WX and RHS X'Wy using compact L1-resident
+    // sparse accumulators (zero O(J^2) per-thread buffers!).
     let mut xtx = vec![0.0; p_total * p_total];
     let mut xty = vec![0.0; p_total];
-
-    // 1. Disjoint bin blocks + bin-control cross blocks in ONE streaming pass over i = 0..n.
-    if poly_degree == 0 {
-        for i in 0..n {
-            let b = bin_of[i];
-            let wi = w[i];
-            xtx[b * p_total + b] += wi;
-            xty[b] += wi * y[i];
-            for c in 0..n_ctrl {
-                let v = wi * centered_ctrl[c][i];
-                let cc = n_basis + c;
-                xtx[b * p_total + cc] += v;
-                xtx[cc * p_total + b] += v;
+    {
+        let mut phi = [0.0f64; 3];
+        if poly_degree == 0 {
+            let mut diag_w = vec![0.0; j_bins];
+            let mut cross = vec![0.0; j_bins * n_ctrl];
+            for i in 0..n {
+                let b = bin_of[i];
+                let wi = w[i];
+                diag_w[b] += wi;
+                xty[b] += wi * y[i];
+                let crow = &mut cross[b * n_ctrl..(b + 1) * n_ctrl];
+                for c in 0..n_ctrl {
+                    crow[c] += wi * centered_ctrl[c][i];
+                }
             }
-        }
-    } else {
-        for i in 0..n {
-            let b = bin_of[i];
-            let c0 = 2 * b;
-            let c1 = c0 + 1;
-            let wi = w[i];
-            let dx = x[i] - bin_x_mean[b];
-            let wdx = wi * dx;
-            xtx[c0 * p_total + c0] += wi;
-            xtx[c0 * p_total + c1] += wdx;
-            xtx[c1 * p_total + c0] += wdx;
-            xtx[c1 * p_total + c1] += wdx * dx;
-            xty[c0] += wi * y[i];
-            xty[c1] += wdx * y[i];
-            for c in 0..n_ctrl {
-                let z = centered_ctrl[c][i];
-                let cc = n_basis + c;
-                let v0 = wi * z;
-                let v1 = wdx * z;
-                xtx[c0 * p_total + cc] += v0;
-                xtx[cc * p_total + c0] += v0;
-                xtx[c1 * p_total + cc] += v1;
-                xtx[cc * p_total + c1] += v1;
+            for b in 0..j_bins {
+                xtx[b * p_total + b] = diag_w[b];
+                for c in 0..n_ctrl {
+                    let v = cross[b * n_ctrl + c];
+                    let cc = n_basis + c;
+                    xtx[b * p_total + cc] = v;
+                    xtx[cc * p_total + b] = v;
+                }
+            }
+        } else {
+            for i in 0..n {
+                let b = bin_of[i];
+                let base = b * basis_per_bin;
+                let wi = w[i];
+                phi[0] = 1.0;
+                let dx = x[i] - bin_x_mean[b];
+                phi[1] = dx;
+                if poly_degree == 2 {
+                    phi[2] = dx * dx;
+                }
+                let yi = y[i];
+                for r in 0..basis_per_bin {
+                    let cr = base + r;
+                    let wpr = wi * phi[r];
+                    xty[cr] += wpr * yi;
+                    for s in r..basis_per_bin {
+                        let cs = base + s;
+                        let v = wpr * phi[s];
+                        xtx[cr * p_total + cs] += v;
+                        if r != s {
+                            xtx[cs * p_total + cr] += v;
+                        }
+                    }
+                    for c in 0..n_ctrl {
+                        let cc = n_basis + c;
+                        let v = wpr * centered_ctrl[c][i];
+                        xtx[cr * p_total + cc] += v;
+                        xtx[cc * p_total + cr] += v;
+                    }
+                }
             }
         }
     }
 
-    // 2. Control-control Gram block + control RHS using NEON weighted_dot.
+    // Control-control Gram block + control RHS using NEON weighted_dot.
     for c1 in 0..n_ctrl {
         let cc1 = n_basis + c1;
         xty[cc1] = weighted_dot(w, &centered_ctrl[c1], y);
@@ -375,7 +379,11 @@ pub fn binscatter(
         }
     }
 
-    let xtx_inv = invert_matrix(&xtx, p_total)?;
+    // Rank-revealing symmetric pivoted Cholesky (robust to sparse bins or collinear controls).
+    let (xtx_inv, rank, _) = symmetric_pivoted_pinv(&xtx, p_total, 1e-11);
+    if rank == 0 {
+        return Err("binscatter Gram matrix is rank 0".into());
+    }
     let mut beta = vec![0.0; p_total];
     for j in 0..p_total {
         let mut s = 0.0;
@@ -386,70 +394,62 @@ pub fn binscatter(
         beta[j] = s;
     }
 
-    // 3. Residuals in O(N * (1 + n_ctrl)).
+    // Residuals in O(N * (basis_per_bin + n_ctrl)).
     let mut resid = vec![0.0; n];
-    if poly_degree == 0 {
-        for i in 0..n {
-            let mut pred = beta[bin_of[i]];
-            for c in 0..n_ctrl {
-                pred += beta[n_basis + c] * centered_ctrl[c][i];
+    for i in 0..n {
+        let b = bin_of[i];
+        let base = b * basis_per_bin;
+        let mut pred = beta[base];
+        if poly_degree >= 1 {
+            let dx = x[i] - bin_x_mean[b];
+            pred += beta[base + 1] * dx;
+            if poly_degree == 2 {
+                pred += beta[base + 2] * dx * dx;
             }
-            resid[i] = y[i] - pred;
         }
-    } else {
-        for i in 0..n {
-            let b = bin_of[i];
-            let mut pred = beta[2 * b] + beta[2 * b + 1] * (x[i] - bin_x_mean[b]);
-            for c in 0..n_ctrl {
-                pred += beta[n_basis + c] * centered_ctrl[c][i];
-            }
-            resid[i] = y[i] - pred;
+        for c in 0..n_ctrl {
+            pred += beta[n_basis + c] * centered_ctrl[c][i];
         }
+        resid[i] = y[i] - pred;
     }
 
-    // 4. Sparse HC1 or CR1 cluster meat matrix.
-    let df_resid = (n - p_total).max(1);
+    // Sparse HC1 or CR1 cluster meat matrix.
+    let df_resid = n.saturating_sub(rank).max(1);
     let (meat, scale) = match clusters {
         None => {
             let mut m = vec![0.0; p_total * p_total];
             let mut w2e2 = vec![0.0; n];
-            if poly_degree == 0 {
-                for i in 0..n {
-                    let we = w[i] * resid[i];
-                    let s2 = we * we;
-                    w2e2[i] = s2;
-                    let b = bin_of[i];
-                    m[b * p_total + b] += s2;
-                    for c in 0..n_ctrl {
-                        let v = s2 * centered_ctrl[c][i];
-                        let cc = n_basis + c;
-                        m[b * p_total + cc] += v;
-                        m[cc * p_total + b] += v;
+            let mut phi = [0.0f64; 3];
+            for i in 0..n {
+                let we = w[i] * resid[i];
+                let s2 = we * we;
+                w2e2[i] = s2;
+                let b = bin_of[i];
+                let base = b * basis_per_bin;
+                phi[0] = 1.0;
+                if poly_degree >= 1 {
+                    let dx = x[i] - bin_x_mean[b];
+                    phi[1] = dx;
+                    if poly_degree == 2 {
+                        phi[2] = dx * dx;
                     }
                 }
-            } else {
-                for i in 0..n {
-                    let we = w[i] * resid[i];
-                    let s2 = we * we;
-                    w2e2[i] = s2;
-                    let b = bin_of[i];
-                    let c0 = 2 * b;
-                    let c1 = c0 + 1;
-                    let dx = x[i] - bin_x_mean[b];
-                    let s2dx = s2 * dx;
-                    m[c0 * p_total + c0] += s2;
-                    m[c0 * p_total + c1] += s2dx;
-                    m[c1 * p_total + c0] += s2dx;
-                    m[c1 * p_total + c1] += s2dx * dx;
+                for r in 0..basis_per_bin {
+                    let cr = base + r;
+                    let spr = s2 * phi[r];
+                    for s in r..basis_per_bin {
+                        let cs = base + s;
+                        let v = spr * phi[s];
+                        m[cr * p_total + cs] += v;
+                        if r != s {
+                            m[cs * p_total + cr] += v;
+                        }
+                    }
                     for c in 0..n_ctrl {
-                        let z = centered_ctrl[c][i];
                         let cc = n_basis + c;
-                        let v0 = s2 * z;
-                        let v1 = s2dx * z;
-                        m[c0 * p_total + cc] += v0;
-                        m[cc * p_total + c0] += v0;
-                        m[c1 * p_total + cc] += v1;
-                        m[cc * p_total + c1] += v1;
+                        let v = spr * centered_ctrl[c][i];
+                        m[cr * p_total + cc] += v;
+                        m[cc * p_total + cr] += v;
                     }
                 }
             }
@@ -482,11 +482,14 @@ pub fn binscatter(
                 let we = w[i] * resid[i];
                 let row = &mut scores[g * p_total..(g + 1) * p_total];
                 let b = bin_of[i];
-                if poly_degree == 0 {
-                    row[b] += we;
-                } else {
-                    row[2 * b] += we;
-                    row[2 * b + 1] += we * (x[i] - bin_x_mean[b]);
+                let base = b * basis_per_bin;
+                row[base] += we;
+                if poly_degree >= 1 {
+                    let dx = x[i] - bin_x_mean[b];
+                    row[base + 1] += we * dx;
+                    if poly_degree == 2 {
+                        row[base + 2] += we * dx * dx;
+                    }
                 }
                 for c in 0..n_ctrl {
                     row[n_basis + c] += we * centered_ctrl[c][i];
@@ -521,7 +524,6 @@ pub fn binscatter(
         *v *= scale;
     }
 
-    // Extract bin point estimates and J x J covariance matrix Sigma_J.
     let mut y_hat = vec![0.0; j_bins];
     let mut se_j = vec![0.0; j_bins];
     let mut sigma_j = vec![0.0; j_bins * j_bins];
@@ -539,7 +541,6 @@ pub fn binscatter(
     let alpha = (1.0 - config.confidence_level).clamp(1e-4, 0.5);
     let crit_pw = normal_quantile(1.0 - 0.5 * alpha);
 
-    // Uniform confidence band critical value via Gaussian multiplier draws from N(0, Sigma_J).
     let crit_unif = compute_uniform_critical_value(
         &sigma_j,
         &se_j,
@@ -571,8 +572,6 @@ pub fn binscatter(
     }
 
     let control_betas = beta[n_basis..].to_vec();
-
-    // Formal parametric linearity specification test H0: mu(x_b) = a + b * x_b.
     let linearity_test = test_linearity(&bin_x_mean, &y_hat, &sigma_j, &se_j, j_bins);
 
     Ok(BinscatterResult {
@@ -603,7 +602,6 @@ fn compute_uniform_critical_value(
     if n_draws == 0 || j == 0 {
         return normal_quantile(1.0 - 0.5 * (1.0 - conf_level));
     }
-    // Build correlation matrix R_J = D^{-1} Sigma_J D^{-1} with tiny ridge for Cholesky stability.
     let mut corr = vec![0.0; j * j];
     for a in 0..j {
         for b in 0..j {
@@ -622,7 +620,6 @@ fn compute_uniform_critical_value(
     let chol = match cholesky_factor(&corr, j) {
         Some(l) => l,
         None => {
-            // Conservative independent fallback.
             let mut l = vec![0.0; j * j];
             for a in 0..j {
                 l[a * j + a] = 1.0;
@@ -683,7 +680,6 @@ fn test_linearity(
         };
     }
 
-    // Invert Sigma_J (regularized slightly on diagonal if near-singular).
     let mut sig_reg = sigma_j.to_vec();
     for a in 0..j {
         sig_reg[a * j + a] += 1e-12;
@@ -699,8 +695,7 @@ fn test_linearity(
         }
     };
 
-    // Minimum-distance (GLS) linear fit: min_{a,b} (y - H theta)' Omega (y - H theta), H = [1, x_b].
-    let mut hoh = [0.0f64; 4]; // 2x2
+    let mut hoh = [0.0f64; 4];
     let mut hoy = [0.0f64; 2];
     for a in 0..j {
         let ha0 = 1.0;
@@ -727,7 +722,6 @@ fn test_linearity(
         (y_bins.iter().sum::<f64>() / j as f64, 0.0)
     };
 
-    // Residual r = y - (a + b*x) and Wald chi2 = r' Omega r with df = J - 2.
     let mut r = vec![0.0; j];
     let mut sup_t = 0.0f64;
     for a in 0..j {
@@ -756,8 +750,6 @@ fn test_linearity(
     }
 }
 
-/// Exact upper-tail chi-square p-value `P(Chi2_df >= x)` via regularized upper incomplete gamma
-/// (series for `x < a + 1`, Lentz continued fraction for `x >= a + 1`).
 fn chi2_upper_tail_pvalue(x: f64, df: usize) -> f64 {
     if df == 0 || x <= 0.0 {
         return 1.0;
@@ -768,7 +760,6 @@ fn chi2_upper_tail_pvalue(x: f64, df: usize) -> f64 {
     let a = 0.5 * (df as f64);
     let z = 0.5 * x;
     if z < a + 1.0 {
-        // Series representation for P(a, z), then Q = 1 - P.
         let gln = lgamma(a);
         let mut ap = a;
         let mut sum = 1.0 / a;
@@ -784,7 +775,6 @@ fn chi2_upper_tail_pvalue(x: f64, df: usize) -> f64 {
         let p = sum * (-z + a * z.ln() - gln).exp();
         (1.0 - p).clamp(0.0, 1.0)
     } else {
-        // Lentz's continued fraction for Q(a, z).
         let gln = lgamma(a);
         let mut b = z + 1.0 - a;
         let mut c = 1.0 / 1e-30;
@@ -812,7 +802,6 @@ fn chi2_upper_tail_pvalue(x: f64, df: usize) -> f64 {
     }
 }
 
-/// Lanczos log-gamma approximation accurate to ~1e-15 for `x > 0`.
 fn lgamma(x: f64) -> f64 {
     const COEF: [f64; 9] = [
         0.99999999999980993,

@@ -1,16 +1,25 @@
 use ineqrif_core::binscatter::{BinscatterConfig, PartitionScheme, binscatter};
 use ineqrif_core::hdfe::HdfeProjector;
 use ineqrif_core::inequality::{
-    atkinson_subgroup_decomposition, ge_subgroup_decomposition, inequality_summary,
-    pareto_hill_sorted, weighted_atkinson, weighted_ge, weighted_gini,
+    atkinson_subgroup_decomposition, ge_subgroup_decomposition, ge01_subgroup_decompositions,
+    inequality_summary, kakwani_reynolds_smolensky, pareto_hill_sorted, weighted_atkinson,
+    weighted_ge, weighted_gini, weighted_sgini,
 };
 use ineqrif_core::linalg::{ColMatrix, VcovType, wls_fit};
-use ineqrif_core::mobility::{intergenerational_mobility, regional_mobility};
-use ineqrif_core::oaxaca::{CategoricalGroup, OaxacaConfig, OaxacaReference, oaxaca_blinder};
-use ineqrif_core::rif::{DensityKernel, RifStat, compute_rif, dfl_oaxaca_rif, rif_hd_regression};
+use ineqrif_core::mobility::{
+    conditional_mobility, intergenerational_mobility, rank_rank_curve, regional_mobility,
+};
+use ineqrif_core::oaxaca::{
+    CategoricalGroup, OaxacaConfig, OaxacaReference, OaxacaVcov, oaxaca_blinder,
+};
+use ineqrif_core::rif::{
+    DensityKernel, RifStat, compute_rif, dfl_oaxaca_rif, rif_hd_regression,
+    rif_hd_regression_multi, rif_hd_regression_with_options,
+};
 use ineqrif_core::rng::Rng;
 use ineqrif_core::segregation::{
-    duncan_dissimilarity, hierarchical_theil_decomposition, segregation_summary,
+    carrington_troske_duncan, duncan_dissimilarity, hierarchical_theil_decomposition,
+    segregation_summary,
 };
 use ineqrif_core::simd::{
     gini_core_sorted, gini_core_sorted_scalar, has_neon_asm, weighted_dot, weighted_dot_scalar,
@@ -257,6 +266,7 @@ fn test_oaxaca_blinder_identities_and_yun_base_invariance() {
             }],
             n_bootstrap: 0,
             bootstrap_seed: 1,
+            vcov: OaxacaVcov::Hc1,
         };
         let cfg2 = OaxacaConfig {
             reference,
@@ -268,6 +278,7 @@ fn test_oaxaca_blinder_identities_and_yun_base_invariance() {
             }],
             n_bootstrap: 0,
             bootstrap_seed: 1,
+            vcov: OaxacaVcov::Hc1,
         };
 
         let r0 = oaxaca_blinder(&y, &x_omit0, &w, &is_a, None, &cfg0).unwrap();
@@ -305,6 +316,7 @@ fn test_oaxaca_blinder_identities_and_yun_base_invariance() {
         categorical_groups: vec![],
         n_bootstrap: 40,
         bootstrap_seed: 99,
+        vcov: OaxacaVcov::Hc1,
     };
     let rb = oaxaca_blinder(&y, &x_omit0, &w, &is_a, None, &cfg_boot).unwrap();
     let bse = rb.bootstrap_se.expect("bootstrap SE missing");
@@ -555,4 +567,165 @@ fn test_chetty_mobility_and_ccff_binscatter_and_segregation() {
         hier.between_h,
         hier.within_h
     );
+
+    // Carrington-Troske random-allocation bias correction sanity check.
+    let ct = carrington_troske_duncan(
+        &counts.iter().map(|r| r[0]).collect::<Vec<_>>(),
+        &counts.iter().map(|r| r[1]).collect::<Vec<_>>(),
+        50,
+        123,
+    )
+    .unwrap();
+    assert!((ct.d_observed - seg.duncan_d_01).abs() < 1e-12);
+    assert!(ct.d_systematic <= ct.d_observed && ct.d_random_mean > 0.0);
+}
+
+#[test]
+fn test_sota_v2_vcov_rank_deficiency_and_extended_metrics() {
+    let mut rng = Rng::from_seed(20261231);
+    let n = 600;
+    let x1: Vec<f64> = (0..n).map(|_| rng.gen_normal()).collect();
+    let x2: Vec<f64> = (0..n).map(|_| rng.gen_normal()).collect();
+    // Exact collinearity: x3 = 2.0 * x1 - 0.5 * x2
+    let x3: Vec<f64> = (0..n).map(|i| 2.0 * x1[i] - 0.5 * x2[i]).collect();
+    let w: Vec<f64> = (0..n).map(|_| 0.5 + 1.5 * rng.gen_f64()).collect();
+    let clusters: Vec<u64> = (0..n).map(|i| (i % 20) as u64).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.5 + 0.8 * x1[i] - 0.4 * x2[i] + 0.5 * rng.gen_normal())
+        .collect();
+
+    // 1. Rank-deficient WLS must cleanly drop 1 column and match full-rank fit predictions.
+    let x_full = ColMatrix::from_cols(vec![vec![1.0; n], x1.clone(), x2.clone()]);
+    let x_collin = ColMatrix::from_cols(vec![vec![1.0; n], x1.clone(), x2.clone(), x3]);
+    let fit_full = wls_fit(&x_full, &y, &w, VcovType::Hc1, 0).unwrap();
+    let fit_collin = wls_fit(&x_collin, &y, &w, VcovType::Hc1, 0).unwrap();
+    assert_eq!(fit_collin.rank, 3);
+    assert_eq!(fit_collin.dropped_cols.len(), 1);
+    assert!((fit_full.r_squared - fit_collin.r_squared).abs() < 1e-11);
+
+    // 2. HC0 < HC1, HC2, HC3 ordering & CR1 / CR3 / HAC all finite and positive.
+    let f_cls = wls_fit(&x_full, &y, &w, VcovType::Classical, 0).unwrap();
+    let f_hc0 = wls_fit(&x_full, &y, &w, VcovType::Hc0, 0).unwrap();
+    let f_hc1 = wls_fit(&x_full, &y, &w, VcovType::Hc1, 0).unwrap();
+    let f_hc2 = wls_fit(&x_full, &y, &w, VcovType::Hc2, 0).unwrap();
+    let f_hc3 = wls_fit(&x_full, &y, &w, VcovType::Hc3, 0).unwrap();
+    let f_cr1 = wls_fit(&x_full, &y, &w, VcovType::Cluster(&clusters), 0).unwrap();
+    let f_cr3 = wls_fit(&x_full, &y, &w, VcovType::ClusterCr3(&clusters), 0).unwrap();
+    let f_hac = wls_fit(&x_full, &y, &w, VcovType::Hac { max_lag: 4 }, 0).unwrap();
+
+    for j in 0..3 {
+        assert!(f_cls.se[j] > 0.0 && f_hc0.se[j] > 0.0);
+        assert!(f_hc1.se[j] > f_hc0.se[j]);
+        assert!(f_hc3.se[j] >= f_hc2.se[j] && f_hc2.se[j] >= f_hc0.se[j]);
+        assert!(f_cr1.se[j] > 0.0 && f_cr3.se[j] >= f_cr1.se[j] * 0.9);
+        assert!(f_hac.se[j] > 0.0 && f_hac.se[j].is_finite());
+    }
+
+    // 3. S-Gini(2) == Gini, Kakwani/Reynolds-Smolensky exact identity, fused GE01 parity.
+    let inc: Vec<f64> = (0..n).map(|_| (10.0 + 0.65 * rng.gen_normal()).exp()).collect();
+    // Progressive tax: 10% below median, 30% above median.
+    let post: Vec<f64> = inc
+        .iter()
+        .map(|&v| if v < 22_000.0 { 0.90 * v } else { 0.70 * v + 4_400.0 })
+        .collect();
+    let g_std = weighted_gini(&inc, &w).unwrap();
+    let g_s2 = weighted_sgini(&inc, &w, 2.0).unwrap();
+    let g_s3 = weighted_sgini(&inc, &w, 3.0).unwrap();
+    assert!((g_std - g_s2).abs() < 1e-12);
+    assert!(g_s3 > g_s2);
+
+    let red = kakwani_reynolds_smolensky(&inc, &post, &w).unwrap();
+    let rhs = (red.avg_tax_rate / (1.0 - red.avg_tax_rate)) * red.kakwani - red.horizontal_reranking;
+    assert!(
+        (red.reynolds_smolensky - rhs).abs() < 1e-12,
+        "RS identity failed: {} vs {}",
+        red.reynolds_smolensky,
+        rhs
+    );
+    assert!(red.kakwani > 0.0 && red.reynolds_smolensky > 0.0);
+
+    let rep = inequality_summary(&inc, &w, 0.05).unwrap();
+    assert!(rep.gini_se > 0.0 && rep.theil_l_se > 0.0 && rep.theil_t_se > 0.0 && rep.ge2_se > 0.0);
+    let grp: Vec<u64> = (0..n).map(|i| (i % 5) as u64).collect();
+    let (d0, d1) = ge01_subgroup_decompositions(&inc, &w, &grp).unwrap();
+    let s0 = ge_subgroup_decomposition(&inc, &w, &grp, 0.0).unwrap();
+    let s1 = ge_subgroup_decomposition(&inc, &w, &grp, 1.0).unwrap();
+    assert!((d0.within - s0.within).abs() < 1e-12 && (d0.between - s0.between).abs() < 1e-12);
+    assert!((d1.within - s1.within).abs() < 1e-12 && (d1.between - s1.between).abs() < 1e-12);
+
+    // 4. Extended RIF mean identities: Mean, Atkinson(0.5, 1.0, 2.0), TopShare(0.10), Palma.
+    let sum_w: f64 = w.iter().sum();
+    for stat in [
+        RifStat::Mean,
+        RifStat::Atkinson(0.5),
+        RifStat::Atkinson(1.0),
+        RifStat::Atkinson(2.0),
+    ] {
+        let rv = compute_rif(&inc, &w, stat, DensityKernel::Gaussian, None).unwrap();
+        let mean_rif: f64 = rv.values.iter().zip(&w).map(|(v, wi)| v * wi).sum::<f64>() / sum_w;
+        assert!(
+            (mean_rif - rv.stat_value).abs() < 1e-11,
+            "Extended RIF mean identity failed for {stat:?}: {mean_rif} vs {}",
+            rv.stat_value
+        );
+    }
+
+    // 5. HDFE singleton dropping & batch multi-stat RIF exact parity.
+    let mut fe1: Vec<u64> = (0..n).map(|i| (i % 15) as u64).collect();
+    let fe2: Vec<u64> = (0..n).map(|i| ((i * 3) % 7) as u64).collect();
+    fe1[0] = 9999; // explicit singleton!
+    fe1[1] = 9998; // explicit singleton!
+    let x_fe = ColMatrix::from_cols(vec![x1.clone(), x2.clone()]);
+    let r_single = rif_hd_regression_with_options(
+        &inc,
+        &x_fe,
+        &w,
+        &[&fe1, &fe2],
+        RifStat::Gini,
+        DensityKernel::Gaussian,
+        None,
+        VcovType::Hc1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(r_single.n_singletons_dropped, 2);
+    assert_eq!(r_single.wls.n_obs, n - 2);
+
+    let r_multi = rif_hd_regression_multi(
+        &inc,
+        &x_fe,
+        &w,
+        &[&fe1, &fe2],
+        &[RifStat::Gini, RifStat::Quantile(0.50), RifStat::TheilT],
+        DensityKernel::Gaussian,
+        None,
+        VcovType::Hc1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(r_multi.len(), 3);
+    assert!((r_multi[0].wls.beta[0] - r_single.wls.beta[0]).abs() < 1e-12);
+    assert!((r_multi[0].wls.se[0] - r_single.wls.se[0]).abs() < 1e-12);
+
+    // 6. Conditional mobility + rank-rank curve + piecewise-quadratic binscatter (degree=2).
+    let curve = rank_rank_curve(&inc, &post, &w, 10).unwrap();
+    assert_eq!(curve.len(), 10);
+    let cmob = conditional_mobility(&inc, &post, &x_fe, &w, VcovType::Hc3).unwrap();
+    assert!(cmob.beta[1] > 0.8 && cmob.se[1] > 0.0);
+
+    let b_quad = binscatter(
+        &x1,
+        &y,
+        &w,
+        Some(&ColMatrix::from_cols(vec![x2])),
+        None,
+        &BinscatterConfig {
+            n_bins: Some(8),
+            poly_degree: 2,
+            ..BinscatterConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(b_quad.poly_degree, 2);
+    assert_eq!(b_quad.bins.len(), 8);
 }

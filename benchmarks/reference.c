@@ -1,6 +1,7 @@
 /*
- * Clang -O3 C reference implementation for ineqrif-rs benchmark & parity verification.
- * Runs identical SplitMix64 datasets over 2 warmup + 9 timed in-process iterations,
+ * Symmetric Clang -O3 -mcpu=native C reference implementation for ineqrif-rs.
+ * Runs identical real empirical (`data/sipp1991_401k.csv`) and large-scale
+ * (50k-500k) workloads over 2 warmup + 9 timed in-process iterations,
  * emitting JSON timings and numerical checksums for direct comparison against Rust + NEON.
  */
 
@@ -43,22 +44,14 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-typedef struct {
-    double y;
-    double w;
-} YWPair;
-
+typedef struct { double y, w; } YWPair;
 static int cmp_yw(const void *a, const void *b) {
     double da = ((const YWPair *)a)->y;
     double db = ((const YWPair *)b)->y;
     return (da > db) - (da < db);
 }
 
-typedef struct {
-    double val;
-    size_t idx;
-} ValIdx;
-
+typedef struct { double val; size_t idx; } ValIdx;
 static int cmp_val_idx(const void *a, const void *b) {
     double da = ((const ValIdx *)a)->val;
     double db = ((const ValIdx *)b)->val;
@@ -100,7 +93,6 @@ static double lorenz_at_sorted(const YWPair *yw, size_t n, double total_w, doubl
     return 1.0;
 }
 
-/* Gauss-Jordan invert k x k matrix */
 static int invert_mat(const double *a, double *inv, int k) {
     double *m = (double *)calloc((size_t)(k * 2 * k), sizeof(double));
     for (int i = 0; i < k; i++) {
@@ -138,15 +130,53 @@ static int invert_mat(const double *a, double *inv, int k) {
     return 0;
 }
 
+/* Load positive-income rows from data/sipp1991_401k.csv (cols: inc=4, educ=6, hown=13) */
+static size_t load_sipp_pos(const char *path, double **inc_out, double **educ_out, uint64_t **hown_out) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) { fprintf(stderr, "cannot open %s\n", path); exit(1); }
+    size_t cap = 10000, n = 0;
+    double *inc = (double *)malloc(cap * sizeof(double));
+    double *educ = (double *)malloc(cap * sizeof(double));
+    uint64_t *hown = (uint64_t *)malloc(cap * sizeof(uint64_t));
+    char line[512];
+    if (!fgets(line, sizeof(line), fp)) { fclose(fp); exit(1); } /* header */
+    while (fgets(line, sizeof(line), fp)) {
+        double cols[14];
+        char *p = line;
+        int ok = 1;
+        for (int c = 0; c < 14; c++) {
+            char *endp;
+            cols[c] = strtod(p, &endp);
+            if (endp == p) { ok = 0; break; }
+            p = (*endp == ',') ? endp + 1 : endp;
+        }
+        if (ok && cols[4] > 0.0) {
+            if (n == cap) {
+                cap *= 2;
+                inc = (double *)realloc(inc, cap * sizeof(double));
+                educ = (double *)realloc(educ, cap * sizeof(double));
+                hown = (uint64_t *)realloc(hown, cap * sizeof(uint64_t));
+            }
+            inc[n] = cols[4];
+            educ[n] = cols[6];
+            hown[n] = (uint64_t)(cols[13] + 0.5);
+            n++;
+        }
+    }
+    fclose(fp);
+    *inc_out = inc; *educ_out = educ; *hown_out = hown;
+    return n;
+}
+
 /* =========================================================================
- * Workload 1: Survey-Weighted Inequality Suite (N = 500,000, 10 groups)
+ * Workload 1: Survey-Weighted Inequality Suite (SIPP real & 495k scale)
  * ========================================================================= */
 typedef struct {
-    double gini, theil_l, theil_t, ge2, a05, a10, a20, palma, top1, pareto_alpha;
+    double gini, gini_se, theil_l, theil_t, ge2, a05, a10, a20, palma, top1, pareto_alpha;
     double ge0_w, ge0_b, ge1_w, ge1_b;
 } IneqOut;
 
-static IneqOut run_ineq_c(const double *y, const double *w, const uint64_t *grp, size_t n) {
+static IneqOut run_ineq_c(const double *y, const double *w, const uint64_t *grp, size_t n, int n_grps) {
     YWPair *yw = (YWPair *)malloc(n * sizeof(YWPair));
     for (size_t i = 0; i < n; i++) { yw[i].y = y[i]; yw[i].w = w[i]; }
     qsort(yw, n, sizeof(YWPair), cmp_yw);
@@ -184,6 +214,25 @@ static IneqOut run_ineq_c(const double *y, const double *w, const uint64_t *grp,
     out.a10 = 1.0 - exp(-out.theil_l);
     out.a20 = 1.0 - cum_w / s_a20;
 
+    /* Linearized Gini RIF SE */
+    double inv_w = 1.0 / cum_w;
+    double sum_if_g = 0.0, cp = 0.0, cpy = 0.0;
+    size_t i = 0;
+    while (i < n) {
+        double val = yw[i].y;
+        size_t j = i + 1;
+        double bw = yw[i].w, bw2 = yw[i].w * yw[i].w;
+        while (j < n && yw[j].y == val) { bw += yw[j].w; bw2 += yw[j].w * yw[j].w; j++; }
+        double bp = bw * inv_w;
+        double mf = cp + 0.5 * bp;
+        double mgl = cpy + 0.5 * bp * val;
+        double if_g = 1.0 + (val * inv_mu) * (2.0 * mf - 1.0 - gini) - 2.0 * inv_mu * mgl - gini;
+        sum_if_g += bw2 * if_g * if_g;
+        cp += bp; cpy += bp * val;
+        i = j;
+    }
+    out.gini_se = sqrt(sum_if_g * ((double)n / (double)(n - 1)) * inv_w * inv_w);
+
     double l40 = lorenz_at_sorted(yw, n, cum_w, sum_wy, 0.40);
     double l90 = lorenz_at_sorted(yw, n, cum_w, sum_wy, 0.90);
     double l99 = lorenz_at_sorted(yw, n, cum_w, sum_wy, 0.99);
@@ -192,34 +241,37 @@ static IneqOut run_ineq_c(const double *y, const double *w, const uint64_t *grp,
 
     double u = weighted_quantile_sorted(yw, n, cum_w, 0.95);
     double tail_w = 0.0, tail_ln = 0.0;
-    for (size_t i = 0; i < n; i++) {
-        if (yw[i].y > u) {
-            tail_w += yw[i].w;
-            tail_ln += yw[i].w * log(yw[i].y / u);
+    for (size_t k = 0; k < n; k++) {
+        if (yw[k].y > u) {
+            tail_w += yw[k].w;
+            tail_ln += yw[k].w * log(yw[k].y / u);
         }
     }
     out.pareto_alpha = tail_w / tail_ln;
 
-    /* 10-group GE(0) & GE(1) subgroup decomposition */
-    double gw[10] = {0}, gwy[10] = {0};
-    for (size_t i = 0; i < n; i++) {
-        uint64_t g = grp[i];
-        gw[g] += w[i];
-        gwy[g] += w[i] * y[i];
+    /* Subgroup GE(0) & GE(1) decomposition */
+    double *gw = (double *)calloc((size_t)n_grps, sizeof(double));
+    double *gwy = (double *)calloc((size_t)n_grps, sizeof(double));
+    for (size_t k = 0; k < n; k++) {
+        uint64_t g = grp[k];
+        gw[g] += w[k];
+        gwy[g] += w[k] * y[k];
     }
-    double gmu[10];
-    for (int g = 0; g < 10; g++) gmu[g] = gwy[g] / gw[g];
-    double g_ge0[10] = {0}, g_ge1[10] = {0};
-    for (size_t i = 0; i < n; i++) {
-        uint64_t g = grp[i];
-        double r = y[i] / gmu[g];
+    double *gmu = (double *)malloc((size_t)n_grps * sizeof(double));
+    for (int g = 0; g < n_grps; g++) gmu[g] = gwy[g] / gw[g];
+    double *g_ge0 = (double *)calloc((size_t)n_grps, sizeof(double));
+    double *g_ge1 = (double *)calloc((size_t)n_grps, sizeof(double));
+    for (size_t k = 0; k < n; k++) {
+        uint64_t g = grp[k];
+        double r = y[k] / gmu[g];
         double lnr = log(r);
-        g_ge0[g] -= w[i] * lnr;
-        g_ge1[g] += w[i] * r * lnr;
+        g_ge0[g] -= w[k] * lnr;
+        g_ge1[g] += w[k] * r * lnr;
     }
     out.ge0_w = 0.0; out.ge0_b = 0.0;
     out.ge1_w = 0.0; out.ge1_b = 0.0;
-    for (int g = 0; g < 10; g++) {
+    for (int g = 0; g < n_grps; g++) {
+        if (gw[g] <= 0.0) continue;
         double vg = gw[g] / cum_w;
         double rel = gmu[g] / mu;
         double sg = vg * rel;
@@ -229,16 +281,14 @@ static IneqOut run_ineq_c(const double *y, const double *w, const uint64_t *grp,
         out.ge1_b += sg * log(rel);
     }
 
-    free(yw);
+    free(gw); free(gwy); free(gmu); free(g_ge0); free(g_ge1); free(yw);
     return out;
 }
 
 /* =========================================================================
  * Workload 2: RIF Quantile(0.50) + 2-Way HDFE (N = 250,000, p = 6, 500x200)
  * ========================================================================= */
-typedef struct {
-    double q50, density_q50, beta0, beta1, se0;
-} RifHdfeOut;
+typedef struct { double q50, density_q50, beta0, beta1, se0; } RifHdfeOut;
 
 static void demean_dim_c(const uint64_t *fe, size_t n_levels, const double *inv_lw,
                          const double *w, double *buf, size_t n, double *scratch) {
@@ -310,7 +360,6 @@ static void absorb_2way_c(const uint64_t *fe1, size_t l1, const double *inv1,
 static RifHdfeOut run_rif_hdfe_c(const double *y, double **xcols, int p,
                                  const double *w, const uint64_t *fe1, size_t l1,
                                  const uint64_t *fe2, size_t l2, size_t n) {
-    /* 1. Compute q50, Silverman bandwidth, Gaussian KDE, RIF */
     YWPair *yw = (YWPair *)malloc(n * sizeof(YWPair));
     double sw = 0.0, swy = 0.0, swyy = 0.0;
     for (size_t i = 0; i < n; i++) {
@@ -340,7 +389,6 @@ static RifHdfeOut run_rif_hdfe_c(const double *y, double **xcols, int p,
     double inv_fq = 1.0 / fq;
     for (size_t i = 0; i < n; i++) rif[i] = q50 + (0.50 - (y[i] <= q50 ? 1.0 : 0.0)) * inv_fq;
 
-    /* 2. Precompute FE inverse weights & absorb */
     double *lw1 = (double *)calloc(l1, sizeof(double));
     double *lw2 = (double *)calloc(l2, sizeof(double));
     for (size_t i = 0; i < n; i++) { lw1[fe1[i]] += w[i]; lw2[fe2[i]] += w[i]; }
@@ -355,7 +403,6 @@ static RifHdfeOut run_rif_hdfe_c(const double *y, double **xcols, int p,
         absorb_2way_c(fe1, l1, lw1, fe2, l2, lw2, w, xcols[j], xt[j], n);
     }
 
-    /* 3. WLS + HC1 SE */
     double *xtx = (double *)calloc((size_t)(p * p), sizeof(double));
     double *xty = (double *)calloc((size_t)p, sizeof(double));
     for (int j = 0; j < p; j++) {
@@ -393,7 +440,6 @@ static RifHdfeOut run_rif_hdfe_c(const double *y, double **xcols, int p,
             meat[k * p + j] = s;
         }
     }
-    /* Compute vcov[0,0] = scale * (inv * meat * inv)[0,0] */
     double v00 = 0.0;
     for (int a = 0; a < p; a++)
         for (int b = 0; b < p; b++)
@@ -407,6 +453,178 @@ static RifHdfeOut run_rif_hdfe_c(const double *y, double **xcols, int p,
     for (int j = 0; j < p; j++) free(xt[j]);
     free(xt); free(xtx); free(xty); free(inv); free(beta); free(resid); free(meat);
     return res;
+}
+
+/* =========================================================================
+ * Workload 3: Kitagawa-Oaxaca-Blinder Pooled (N = 200,000, p = 8 covariates)
+ * ========================================================================= */
+typedef struct {
+    double total_gap, explained, unexplained, endowments, coefficients, interaction, endowments_se;
+} OaxacaOut;
+
+static void wls_fit_c(double **cols, int p, const double *y, const double *w, size_t n,
+                      double *beta, double *vcov) {
+    double *xtx = (double *)calloc((size_t)(p * p), sizeof(double));
+    double *xty = (double *)calloc((size_t)p, sizeof(double));
+    for (int j = 0; j < p; j++) {
+        double sy = 0.0;
+        for (size_t i = 0; i < n; i++) sy += w[i] * cols[j][i] * y[i];
+        xty[j] = sy;
+        for (int k = j; k < p; k++) {
+            double s = 0.0;
+            for (size_t i = 0; i < n; i++) s += w[i] * cols[j][i] * cols[k][i];
+            xtx[j * p + k] = s;
+            xtx[k * p + j] = s;
+        }
+    }
+    double *inv = (double *)malloc((size_t)(p * p) * sizeof(double));
+    invert_mat(xtx, inv, p);
+    for (int j = 0; j < p; j++) {
+        double s = 0.0;
+        for (int k = 0; k < p; k++) s += inv[j * p + k] * xty[k];
+        beta[j] = s;
+    }
+    double *w2e2 = (double *)malloc(n * sizeof(double));
+    for (size_t i = 0; i < n; i++) {
+        double pred = 0.0;
+        for (int j = 0; j < p; j++) pred += beta[j] * cols[j][i];
+        double we = w[i] * (y[i] - pred);
+        w2e2[i] = we * we;
+    }
+    double *meat = (double *)calloc((size_t)(p * p), sizeof(double));
+    for (int j = 0; j < p; j++) {
+        for (int k = j; k < p; k++) {
+            double s = 0.0;
+            for (size_t i = 0; i < n; i++) s += w2e2[i] * cols[j][i] * cols[k][i];
+            meat[j * p + k] = s;
+            meat[k * p + j] = s;
+        }
+    }
+    double *bm = (double *)calloc((size_t)(p * p), sizeof(double));
+    for (int i = 0; i < p; i++)
+        for (int t = 0; t < p; t++)
+            for (int j = 0; j < p; j++)
+                bm[i * p + j] += inv[i * p + t] * meat[t * p + j];
+    double sc = (double)n / (double)(n - (size_t)p);
+    memset(vcov, 0, (size_t)(p * p) * sizeof(double));
+    for (int i = 0; i < p; i++)
+        for (int t = 0; t < p; t++)
+            for (int j = 0; j < p; j++)
+                vcov[i * p + j] += sc * bm[i * p + t] * inv[t * p + j];
+    free(xtx); free(xty); free(inv); free(w2e2); free(meat); free(bm);
+}
+
+static OaxacaOut run_oaxaca_c(const double *y, double **xcols, int p_cov, const double *w,
+                              const int *is_a, size_t n) {
+    int p = p_cov + 1;
+    size_t na = 0, nb = 0;
+    for (size_t i = 0; i < n; i++) { if (is_a[i]) na++; else nb++; }
+
+    double **xa = (double **)malloc((size_t)p * sizeof(double *));
+    double **xb = (double **)malloc((size_t)p * sizeof(double *));
+    double **xp = (double **)malloc((size_t)(p + 1) * sizeof(double *));
+    for (int j = 0; j < p; j++) {
+        xa[j] = (double *)malloc(na * sizeof(double));
+        xb[j] = (double *)malloc(nb * sizeof(double));
+        xp[j] = (double *)malloc(n * sizeof(double));
+    }
+    xp[p] = (double *)malloc(n * sizeof(double));
+    double *ya = (double *)malloc(na * sizeof(double));
+    double *yb = (double *)malloc(nb * sizeof(double));
+    double *wa = (double *)malloc(na * sizeof(double));
+    double *wb = (double *)malloc(nb * sizeof(double));
+
+    size_t ia = 0, ib = 0;
+    for (size_t i = 0; i < n; i++) {
+        xp[0][i] = 1.0;
+        for (int j = 0; j < p_cov; j++) xp[j + 1][i] = xcols[j][i];
+        xp[p][i] = is_a[i] ? 1.0 : 0.0;
+        if (is_a[i]) {
+            xa[0][ia] = 1.0;
+            for (int j = 0; j < p_cov; j++) xa[j + 1][ia] = xcols[j][i];
+            ya[ia] = y[i]; wa[ia] = w[i]; ia++;
+        } else {
+            xb[0][ib] = 1.0;
+            for (int j = 0; j < p_cov; j++) xb[j + 1][ib] = xcols[j][i];
+            yb[ib] = y[i]; wb[ib] = w[i]; ib++;
+        }
+    }
+
+    double *ba = (double *)malloc((size_t)p * sizeof(double));
+    double *vba = (double *)malloc((size_t)(p * p) * sizeof(double));
+    double *bb = (double *)malloc((size_t)p * sizeof(double));
+    double *vbb = (double *)malloc((size_t)(p * p) * sizeof(double));
+    double *bp = (double *)malloc((size_t)(p + 1) * sizeof(double));
+    double *vbp = (double *)malloc((size_t)((p + 1) * (p + 1)) * sizeof(double));
+
+    wls_fit_c(xa, p, ya, wa, na, ba, vba);
+    wls_fit_c(xb, p, yb, wb, nb, bb, vbb);
+    wls_fit_c(xp, p + 1, y, w, n, bp, vbp);
+
+    double twa = 0, twb = 0, mya = 0, myb = 0;
+    for (size_t i = 0; i < na; i++) { twa += wa[i]; mya += wa[i] * ya[i]; }
+    for (size_t i = 0; i < nb; i++) { twb += wb[i]; myb += wb[i] * yb[i]; }
+    mya /= twa; myb /= twb;
+
+    double *mxa = (double *)calloc((size_t)p, sizeof(double));
+    double *mxb = (double *)calloc((size_t)p, sizeof(double));
+    for (int j = 0; j < p; j++) {
+        double sa = 0, sb = 0;
+        for (size_t i = 0; i < na; i++) sa += wa[i] * xa[j][i];
+        for (size_t i = 0; i < nb; i++) sb += wb[i] * xb[j][i];
+        mxa[j] = sa / twa; mxb[j] = sb / twb;
+    }
+
+    double *vxa = (double *)calloc((size_t)(p * p), sizeof(double));
+    double *vxb = (double *)calloc((size_t)(p * p), sizeof(double));
+    double sca = ((double)na / (double)(na - 1)) / (twa * twa);
+    double scb = ((double)nb / (double)(nb - 1)) / (twb * twb);
+    for (int j = 1; j < p; j++) {
+        for (int k = j; k < p; k++) {
+            double sa = 0, sb = 0;
+            for (size_t i = 0; i < na; i++)
+                sa += wa[i] * wa[i] * (xa[j][i] - mxa[j]) * (xa[k][i] - mxa[k]);
+            for (size_t i = 0; i < nb; i++)
+                sb += wb[i] * wb[i] * (xb[j][i] - mxb[j]) * (xb[k][i] - mxb[k]);
+            vxa[j * p + k] = vxa[k * p + j] = sa * sca;
+            vxb[j * p + k] = vxb[k * p + j] = sb * scb;
+        }
+    }
+
+    double dx[16], db[16];
+    double exp_v = 0, end_v = 0, coef_v = 0, int_v = 0;
+    for (int j = 0; j < p; j++) {
+        dx[j] = mxa[j] - mxb[j];
+        db[j] = ba[j] - bb[j];
+        exp_v += dx[j] * bp[j];
+        end_v += dx[j] * bb[j];
+        coef_v += mxb[j] * db[j];
+        int_v += dx[j] * db[j];
+    }
+    double end_var = 0.0;
+    for (int i = 0; i < p; i++) {
+        for (int j = 0; j < p; j++) {
+            double vdx = vxa[i * p + j] + vxb[i * p + j];
+            double vb = vbb[i * p + j];
+            end_var += dx[i] * vb * dx[j] + bb[i] * vdx * bb[j] + vdx * vb;
+        }
+    }
+
+    OaxacaOut out;
+    out.total_gap = mya - myb;
+    out.explained = exp_v;
+    out.unexplained = out.total_gap - exp_v;
+    out.endowments = end_v;
+    out.coefficients = coef_v;
+    out.interaction = int_v;
+    out.endowments_se = sqrt(fmax(0.0, end_var));
+
+    for (int j = 0; j < p; j++) { free(xa[j]); free(xb[j]); free(xp[j]); }
+    free(xp[p]); free(xa); free(xb); free(xp);
+    free(ya); free(yb); free(wa); free(wb);
+    free(ba); free(vba); free(bb); free(vbb); free(bp); free(vbp);
+    free(mxa); free(mxb); free(vxa); free(vxb);
+    return out;
 }
 
 /* =========================================================================
@@ -467,7 +685,6 @@ static MobOut run_mobility_c(const double *p_inc, const double *c_inc, const dou
     double v01 = sc * (bm00 * b01 + bm01 * b11);
     double v11 = sc * (bm10 * b01 + bm11 * b11);
 
-    /* IGE */
     double lsw = 0, lswx = 0, lswy = 0, lswxx = 0, lswxy = 0;
     for (size_t i = 0; i < n; i++) {
         double lx = log(p_inc[i]), ly = log(c_inc[i]), wi = w[i];
@@ -476,7 +693,6 @@ static MobOut run_mobility_c(const double *p_inc, const double *c_inc, const dou
     }
     double ige = (lsw * lswxy - lswx * lswy) / (lsw * lswxx - lswx * lswx);
 
-    /* 5x5 transition matrix */
     double tm[5][5] = {{0}};
     double rw[5] = {0};
     for (size_t i = 0; i < n; i++) {
@@ -504,26 +720,171 @@ static MobOut run_mobility_c(const double *p_inc, const double *c_inc, const dou
     return out;
 }
 
+/* =========================================================================
+ * Workload 5: CCFF Binscatter (N = 200,000, J = 100, 3 controls)
+ * ========================================================================= */
+typedef struct { double ctrl_beta0, bin0_yhat, bin_last_yhat; } BinOut;
+
+static BinOut run_binscatter_c(const double *x, const double *y, const double *w,
+                               double **ctrl, int n_ctrl, int j_bins, size_t n) {
+    YWPair *xw = (YWPair *)malloc(n * sizeof(YWPair));
+    double total_w = 0.0;
+    for (size_t i = 0; i < n; i++) { xw[i].y = x[i]; xw[i].w = w[i]; total_w += w[i]; }
+    qsort(xw, n, sizeof(YWPair), cmp_yw);
+
+    double *knots = (double *)malloc((size_t)(j_bins - 1) * sizeof(double));
+    for (int b = 1; b < j_bins; b++)
+        knots[b - 1] = weighted_quantile_sorted(xw, n, total_w, (double)b / (double)j_bins);
+    free(xw);
+
+    double **cc = (double **)malloc((size_t)n_ctrl * sizeof(double *));
+    for (int c = 0; c < n_ctrl; c++) {
+        double sc = 0.0;
+        for (size_t i = 0; i < n; i++) sc += w[i] * ctrl[c][i];
+        double mc = sc / total_w;
+        cc[c] = (double *)malloc(n * sizeof(double));
+        for (size_t i = 0; i < n; i++) cc[c][i] = ctrl[c][i] - mc;
+    }
+
+    int p = j_bins + n_ctrl;
+    double *xtx = (double *)calloc((size_t)(p * p), sizeof(double));
+    double *xty = (double *)calloc((size_t)p, sizeof(double));
+    for (size_t i = 0; i < n; i++) {
+        double xi = x[i];
+        int lo = 0, hi = j_bins - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (knots[mid] < xi) lo = mid + 1; else hi = mid;
+        }
+        int b = lo;
+        double wi = w[i];
+        xtx[b * p + b] += wi;
+        xty[b] += wi * y[i];
+        for (int c = 0; c < n_ctrl; c++) {
+            double v = wi * cc[c][i];
+            int col = j_bins + c;
+            xtx[b * p + col] += v;
+            xtx[col * p + b] += v;
+        }
+    }
+    for (int c1 = 0; c1 < n_ctrl; c1++) {
+        double sy = 0.0;
+        for (size_t i = 0; i < n; i++) sy += w[i] * cc[c1][i] * y[i];
+        xty[j_bins + c1] = sy;
+        for (int c2 = c1; c2 < n_ctrl; c2++) {
+            double s = 0.0;
+            for (size_t i = 0; i < n; i++) s += w[i] * cc[c1][i] * cc[c2][i];
+            xtx[(j_bins + c1) * p + (j_bins + c2)] = s;
+            xtx[(j_bins + c2) * p + (j_bins + c1)] = s;
+        }
+    }
+    double *inv = (double *)malloc((size_t)(p * p) * sizeof(double));
+    invert_mat(xtx, inv, p);
+    double *beta = (double *)calloc((size_t)p, sizeof(double));
+    for (int j = 0; j < p; j++)
+        for (int k = 0; k < p; k++)
+            beta[j] += inv[j * p + k] * xty[k];
+
+    BinOut out = { beta[j_bins], beta[0], beta[j_bins - 1] };
+    free(knots); for (int c = 0; c < n_ctrl; c++) free(cc[c]); free(cc);
+    free(xtx); free(xty); free(inv); free(beta);
+    return out;
+}
+
+/* =========================================================================
+ * Workload 7: Hierarchical Spatial Segregation (T = 50,000, 4 grps, 50 regs)
+ * ========================================================================= */
+typedef struct { double total_h, between_h, within_h, total_m; } SegOut;
+
+static SegOut run_segregation_c(const double *counts, const uint64_t *reg, size_t n_tracts, int n_regs) {
+    double tot_g[4] = {0}, tot_pop = 0.0, tot_we = 0.0;
+    double *r_pop = (double *)calloc((size_t)n_regs, sizeof(double));
+    double *r_g = (double *)calloc((size_t)(n_regs * 4), sizeof(double));
+    double *r_we = (double *)calloc((size_t)n_regs, sizeof(double));
+
+    for (size_t t = 0; t < n_tracts; t++) {
+        uint64_t r = reg[t];
+        const double *row = counts + t * 4;
+        double nt = row[0] + row[1] + row[2] + row[3];
+        r_pop[r] += nt;
+        tot_pop += nt;
+        for (int g = 0; g < 4; g++) { tot_g[g] += row[g]; r_g[r * 4 + g] += row[g]; }
+        if (nt > 0.0) {
+            double inv_nt = 1.0 / nt, et = 0.0;
+            for (int g = 0; g < 4; g++) {
+                double p = row[g] * inv_nt;
+                if (p > 0.0) et -= p * log(p);
+            }
+            tot_we += nt * et;
+            r_we[r] += nt * et;
+        }
+    }
+    double city_e = 0.0;
+    for (int g = 0; g < 4; g++) { double p = tot_g[g] / tot_pop; if (p > 0.0) city_e -= p * log(p); }
+    double total_m = city_e - tot_we / tot_pop;
+    double total_h = total_m / city_e;
+
+    double w_re = 0.0, within_m = 0.0, within_h = 0.0;
+    for (int r = 0; r < n_regs; r++) {
+        double rp = r_pop[r], re = 0.0;
+        for (int g = 0; g < 4; g++) { double p = r_g[r * 4 + g] / rp; if (p > 0.0) re -= p * log(p); }
+        w_re += rp * re;
+        double wm = re - r_we[r] / rp;
+        double ps = rp / tot_pop;
+        within_m += ps * wm;
+        within_h += (ps * re / city_e) * (wm / re);
+    }
+    double between_m = city_e - w_re / tot_pop;
+    double between_h = between_m / city_e;
+    free(r_pop); free(r_g); free(r_we);
+    SegOut out = { total_h, between_h, within_h, total_m };
+    return out;
+}
+
 int main(void) {
-    /* Workload 1: Inequality 500k */
-    size_t n1 = 500000;
+    /* Load real SIPP 1991 dataset */
+    double *sipp_inc, *sipp_educ;
+    uint64_t *sipp_hown;
+    size_t n_sipp = load_sipp_pos("data/sipp1991_401k.csv", &sipp_inc, &sipp_educ, &sipp_hown);
+    double *sipp_w = (double *)malloc(n_sipp * sizeof(double));
+    for (size_t i = 0; i < n_sipp; i++) sipp_w[i] = 1.0;
+
+    IneqOut r_sipp;
+    double t_sipp[REPS];
+    for (int i = 0; i < WARMUP; i++) r_sipp = run_ineq_c(sipp_inc, sipp_w, sipp_hown, n_sipp, 2);
+    for (int i = 0; i < REPS; i++) {
+        double a = now_ms();
+        r_sipp = run_ineq_c(sipp_inc, sipp_w, sipp_hown, n_sipp, 2);
+        t_sipp[i] = now_ms() - a;
+    }
+    double m_sipp, mn_sipp, mx_sipp;
+    summarize_times(t_sipp, REPS, &m_sipp, &mn_sipp, &mx_sipp);
+
+    /* Workload 1: Real SIPP 50x scale (495,500 rows, 10 groups) */
+    size_t n1 = n_sipp * 50;
     double *y1 = (double *)malloc(n1 * sizeof(double));
     double *w1 = (double *)malloc(n1 * sizeof(double));
     uint64_t *g1 = (uint64_t *)malloc(n1 * sizeof(uint64_t));
     uint64_t st1 = 0x1111222233334444ULL;
-    for (size_t i = 0; i < n1; i++) {
-        uint64_t grp = i % 10;
-        double z = next_normal(&st1);
-        y1[i] = exp(10.0 + 0.08 * (double)grp + 0.72 * z);
-        w1[i] = 0.5 + 2.5 * next_u01(&st1);
-        g1[i] = grp;
+    size_t pos1 = 0;
+    for (int rep = 0; rep < 50; rep++) {
+        for (size_t i = 0; i < n_sipp; i++) {
+            double jitter = 1.0 + 0.002 * next_normal(&st1);
+            double v = sipp_inc[i] * jitter;
+            y1[pos1] = v > 1.0 ? v : 1.0;
+            w1[pos1] = 0.5 + 2.5 * next_u01(&st1);
+            double ed = sipp_educ[i];
+            uint64_t eb = (ed < 12.0) ? 0 : (ed == 12.0 ? 1 : (ed < 16.0 ? 2 : (ed == 16.0 ? 3 : 4)));
+            g1[pos1] = sipp_hown[i] * 5 + eb;
+            pos1++;
+        }
     }
     IneqOut r1;
     double t1[REPS];
-    for (int i = 0; i < WARMUP; i++) r1 = run_ineq_c(y1, w1, g1, n1);
+    for (int i = 0; i < WARMUP; i++) r1 = run_ineq_c(y1, w1, g1, n1, 10);
     for (int i = 0; i < REPS; i++) {
         double a = now_ms();
-        r1 = run_ineq_c(y1, w1, g1, n1);
+        r1 = run_ineq_c(y1, w1, g1, n1, 10);
         t1[i] = now_ms() - a;
     }
     double m1, mn1, mx1;
@@ -562,6 +923,43 @@ int main(void) {
     double m2, mn2, mx2;
     summarize_times(t2, REPS, &m2, &mn2, &mx2);
 
+    /* Workload 3: Oaxaca 200k */
+    size_t n3 = 200000;
+    double *y3 = (double *)malloc(n3 * sizeof(double));
+    double *w3 = (double *)malloc(n3 * sizeof(double));
+    int *is_a3 = (int *)malloc(n3 * sizeof(int));
+    double *x3[8];
+    for (int j = 0; j < 8; j++) x3[j] = (double *)malloc(n3 * sizeof(double));
+    uint64_t st3 = 0x3333444455556666ULL;
+    for (size_t i = 0; i < n3; i++) {
+        int ga = (i % 2 == 0) ? 1 : 0;
+        is_a3[i] = ga;
+        double lin = ga ? 10.4 : 10.1;
+        for (int j = 0; j < 4; j++) {
+            double v = next_normal(&st3) + (ga ? 0.25 : 0.0);
+            x3[j][i] = v;
+            lin += ((ga ? 0.22 : 0.17) - 0.02 * (double)j) * v;
+        }
+        uint64_t c1 = splitmix64(&st3) % 3;
+        x3[4][i] = (c1 == 1) ? 1.0 : 0.0;
+        x3[5][i] = (c1 == 2) ? 1.0 : 0.0;
+        uint64_t c2 = splitmix64(&st3) % 3;
+        x3[6][i] = (c2 == 1) ? 1.0 : 0.0;
+        x3[7][i] = (c2 == 2) ? 1.0 : 0.0;
+        y3[i] = lin + 0.15 * (double)c1 - 0.10 * (double)c2 + 0.5 * next_normal(&st3);
+        w3[i] = 0.5 + 2.0 * next_u01(&st3);
+    }
+    OaxacaOut r3;
+    double t3[REPS];
+    for (int i = 0; i < WARMUP; i++) r3 = run_oaxaca_c(y3, x3, 8, w3, is_a3, n3);
+    for (int i = 0; i < REPS; i++) {
+        double a = now_ms();
+        r3 = run_oaxaca_c(y3, x3, 8, w3, is_a3, n3);
+        t3[i] = now_ms() - a;
+    }
+    double m3, mn3, mx3;
+    summarize_times(t3, REPS, &m3, &mn3, &mx3);
+
     /* Workload 4: Chetty Mobility 500k */
     size_t n4 = 500000;
     double *p4 = (double *)malloc(n4 * sizeof(double));
@@ -571,8 +969,7 @@ int main(void) {
     for (size_t i = 0; i < n4; i++) {
         double lp = 10.5 + 0.8 * next_normal(&st4);
         double lc = 6.9 + 0.34 * lp + 0.68 * next_normal(&st4);
-        p4[i] = exp(lp);
-        c4[i] = exp(lc);
+        p4[i] = exp(lp); c4[i] = exp(lc);
         w4[i] = 0.5 + 2.0 * next_u01(&st4);
     }
     MobOut r4;
@@ -586,13 +983,79 @@ int main(void) {
     double m4, mn4, mx4;
     summarize_times(t4, REPS, &m4, &mn4, &mx4);
 
+    /* Workload 5: Binscatter 200k */
+    size_t n5 = 200000;
+    double *x5 = (double *)malloc(n5 * sizeof(double));
+    double *y5 = (double *)malloc(n5 * sizeof(double));
+    double *w5 = (double *)malloc(n5 * sizeof(double));
+    double *c5[3];
+    for (int j = 0; j < 3; j++) c5[j] = (double *)malloc(n5 * sizeof(double));
+    uint64_t st5 = 0x5555666677778888ULL;
+    for (size_t i = 0; i < n5; i++) {
+        double xi = next_normal(&st5);
+        double z0 = 0.5 * xi + next_normal(&st5);
+        double z1 = -0.3 * xi + next_normal(&st5);
+        double z2 = next_normal(&st5);
+        x5[i] = xi;
+        y5[i] = 2.0 + 0.8 * xi + 0.35 * xi * xi + 1.2 * z0 - 0.6 * z1 + 0.4 * z2 + 0.7 * next_normal(&st5);
+        w5[i] = 0.5 + 2.0 * next_u01(&st5);
+        c5[0][i] = z0; c5[1][i] = z1; c5[2][i] = z2;
+    }
+    BinOut r5;
+    double t5[REPS];
+    for (int i = 0; i < WARMUP; i++) r5 = run_binscatter_c(x5, y5, w5, c5, 3, 100, n5);
+    for (int i = 0; i < REPS; i++) {
+        double a = now_ms();
+        r5 = run_binscatter_c(x5, y5, w5, c5, 3, 100, n5);
+        t5[i] = now_ms() - a;
+    }
+    double m5, mn5, mx5;
+    summarize_times(t5, REPS, &m5, &mn5, &mx5);
+
+    /* Workload 7: Hierarchical Segregation 50k */
+    size_t t7 = 50000;
+    double *cnt7 = (double *)malloc(t7 * 4 * sizeof(double));
+    uint64_t *reg7 = (uint64_t *)malloc(t7 * sizeof(uint64_t));
+    uint64_t st7 = 0x777788889999aaaaULL;
+    for (size_t i = 0; i < t7; i++) {
+        uint64_t r = i % 50;
+        reg7[i] = r;
+        double bias = (double)r / 50.0;
+        cnt7[i * 4 + 0] = 10.0 + 400.0 * (0.2 + 0.6 * bias) * next_u01(&st7);
+        cnt7[i * 4 + 1] = 10.0 + 300.0 * (0.8 - 0.5 * bias) * next_u01(&st7);
+        cnt7[i * 4 + 2] = 10.0 + 200.0 * next_u01(&st7);
+        cnt7[i * 4 + 3] = 10.0 + 150.0 * next_u01(&st7);
+    }
+    SegOut r7;
+    double t7_arr[REPS];
+    for (int i = 0; i < WARMUP; i++) r7 = run_segregation_c(cnt7, reg7, t7, 50);
+    for (int i = 0; i < REPS; i++) {
+        double a = now_ms();
+        r7 = run_segregation_c(cnt7, reg7, t7, 50);
+        t7_arr[i] = now_ms() - a;
+    }
+    double m7, mn7, mx7;
+    summarize_times(t7_arr, REPS, &m7, &mn7, &mx7);
+
     printf("{\n");
+    printf("  \"empirical\": {\n");
+    printf("    \"sipp1991_ineq\": {\n");
+    printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m_sipp, mn_sipp, mx_sipp);
+    printf("      \"checksums\": {\n");
+    printf("        \"gini\": %.12f, \"gini_se\": %.12f, \"theil_l\": %.12f, \"theil_t\": %.12f, \"ge2\": %.12f,\n",
+           r_sipp.gini, r_sipp.gini_se, r_sipp.theil_l, r_sipp.theil_t, r_sipp.ge2);
+    printf("        \"palma_ratio\": %.12f, \"top_1_share\": %.12f, \"pareto_alpha\": %.12f,\n",
+           r_sipp.palma, r_sipp.top1, r_sipp.pareto_alpha);
+    printf("        \"ge0_within\": %.12f, \"ge0_between\": %.12f\n", r_sipp.ge0_w, r_sipp.ge0_b);
+    printf("      }\n");
+    printf("    }\n");
+    printf("  },\n");
     printf("  \"workloads\": {\n");
-    printf("    \"inequality_500k\": {\n");
+    printf("    \"sipp_scale_ineq_495k\": {\n");
     printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m1, mn1, mx1);
     printf("      \"checksums\": {\n");
-    printf("        \"gini\": %.12f, \"theil_l\": %.12f, \"theil_t\": %.12f, \"ge2\": %.12f,\n",
-           r1.gini, r1.theil_l, r1.theil_t, r1.ge2);
+    printf("        \"gini\": %.12f, \"gini_se\": %.12f, \"theil_l\": %.12f, \"theil_t\": %.12f, \"ge2\": %.12f,\n",
+           r1.gini, r1.gini_se, r1.theil_l, r1.theil_t, r1.ge2);
     printf("        \"atkinson_05\": %.12f, \"atkinson_10\": %.12f, \"atkinson_20\": %.12f,\n",
            r1.a05, r1.a10, r1.a20);
     printf("        \"palma_ratio\": %.12f, \"top_1_share\": %.12f, \"pareto_alpha\": %.12f,\n",
@@ -608,6 +1071,15 @@ int main(void) {
            r2.q50, r2.density_q50, r2.beta0, r2.beta1, r2.se0);
     printf("      }\n");
     printf("    },\n");
+    printf("    \"oaxaca_yun_200k\": {\n");
+    printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m3, mn3, mx3);
+    printf("      \"checksums\": {\n");
+    printf("        \"total_gap\": %.12f, \"explained\": %.12f, \"unexplained\": %.12f,\n",
+           r3.total_gap, r3.explained, r3.unexplained);
+    printf("        \"endowments\": %.12f, \"coefficients\": %.12f, \"interaction\": %.12f, \"endowments_se\": %.12f\n",
+           r3.endowments, r3.coefficients, r3.interaction, r3.endowments_se);
+    printf("      }\n");
+    printf("    },\n");
     printf("    \"chetty_mobility_500k\": {\n");
     printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m4, mn4, mx4);
     printf("      \"checksums\": {\n");
@@ -616,13 +1088,22 @@ int main(void) {
     printf("        \"ige\": %.12f, \"p_1_5\": %.12f, \"shorrocks\": %.12f\n",
            r4.ige, r4.p15, r4.shorrocks);
     printf("      }\n");
+    printf("    },\n");
+    printf("    \"binscatter_ccff_200k\": {\n");
+    printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m5, mn5, mx5);
+    printf("      \"checksums\": {\n");
+    printf("        \"ctrl_beta0\": %.12f, \"bin0_yhat\": %.12f, \"bin_last_yhat\": %.12f\n",
+           r5.ctrl_beta0, r5.bin0_yhat, r5.bin_last_yhat);
+    printf("      }\n");
+    printf("    },\n");
+    printf("    \"segregation_hier_50k\": {\n");
+    printf("      \"median_ms\": %.4f, \"min_ms\": %.4f, \"max_ms\": %.4f,\n", m7, mn7, mx7);
+    printf("      \"checksums\": {\n");
+    printf("        \"total_h\": %.12f, \"between_h\": %.12f, \"within_h\": %.12f, \"total_m\": %.12f\n",
+           r7.total_h, r7.between_h, r7.within_h, r7.total_m);
+    printf("      }\n");
     printf("    }\n");
     printf("  }\n");
     printf("}\n");
-
-    free(y1); free(w1); free(g1);
-    free(y2); free(w2); free(fe1); free(fe2);
-    for (int j = 0; j < 6; j++) free(x2[j]);
-    free(p4); free(c4); free(w4);
     return 0;
 }

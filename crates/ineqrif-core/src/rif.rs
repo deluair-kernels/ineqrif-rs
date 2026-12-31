@@ -1,10 +1,12 @@
 //! Firpo-Fortin-Lemieux (2009, 2018) Recentered Influence Function (RIF) unconditional
-//! quantile / Gini / variance / Theil / quantile-ratio regressions with multi-way HDFE
-//! absorption (`rifhdreg`) and DiNardo-Fortin-Lemieux (1996) reweighted RIF-Oaxaca-Blinder
+//! quantile / Gini / variance / Theil / Atkinson / Palma / top-share / IQR / quantile-ratio
+//! regressions with multi-way HDFE absorption (`rifhdreg`), batch multi-quantile HDFE sharing
+//! a single X projection, and DiNardo-Fortin-Lemieux (1996) reweighted RIF-Oaxaca-Blinder
 //! (`oaxaca_rif`).
 
 use crate::hdfe::HdfeProjector;
-use crate::linalg::{ColMatrix, VcovType, WlsResult, weighted_logit_fit, wls_fit};
+use crate::inequality::lorenz_ordinates_sorted;
+use crate::linalg::{ColMatrix, VcovType, WlsResult, default_threads, weighted_logit_fit, wls_fit};
 use crate::rng::Rng;
 use crate::simd::weighted_moments;
 use crate::sort::{argsort_f64, weighted_quantiles_sorted};
@@ -21,11 +23,17 @@ pub enum DensityKernel {
 /// Distributional statistic `nu(F)` whose Recentered Influence Function is computed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RifStat {
+    Mean,
     Quantile(f64),
     Variance,
     Gini,
     TheilT,
     TheilL,
+    Atkinson(f64),
+    Palma,
+    /// Income share held by the top `top_fraction` (e.g. `0.10` for Top 10%, `0.01` for Top 1%).
+    TopShare(f64),
+    InterquantileRange { tau_hi: f64, tau_lo: f64 },
     QuantileRatio { tau_hi: f64, tau_lo: f64 },
     LogQuantileRatio { tau_hi: f64, tau_lo: f64 },
 }
@@ -34,7 +42,7 @@ pub enum RifStat {
 #[derive(Clone, Debug)]
 pub struct RifVector {
     pub stat: RifStat,
-    /// Exact distributional statistic `nu(F)` (equals weighted mean of `values`).
+    /// Exact distributional statistic `nu(F)` (equals weighted mean of `values` for smooth stats).
     pub stat_value: f64,
     /// RIF value for each observation in original order.
     pub values: Vec<f64>,
@@ -51,6 +59,7 @@ pub struct RifRegressionResult {
     pub wls: WlsResult,
     pub fe_dims_absorbed: usize,
     pub df_absorbed: usize,
+    pub n_singletons_dropped: usize,
     pub cg_iters_y: usize,
 }
 
@@ -99,7 +108,6 @@ pub fn weighted_kde_at(
             let mut sum = 0.0;
             for i in 0..y.len() {
                 let u = (y[i] - q) * inv_h;
-                // Skip negligible tails (exp(-0.5 * 64) < 1e-14) for speed.
                 if u.abs() < 8.5 {
                     sum += w[i] * (-0.5 * u * u).exp();
                 }
@@ -134,7 +142,7 @@ pub fn silverman_bandwidth(y_sorted: &[f64], w_sorted: &[f64], total_w: f64, std
 }
 
 /// Computes the exact Recentered Influence Function vector for `stat`.
-/// Guarantees that the weighted mean of `values` equals `stat_value`.
+/// Guarantees that the weighted mean of `values` equals `stat_value` for smooth statistics.
 pub fn compute_rif(
     y: &[f64],
     w: &[f64],
@@ -155,6 +163,13 @@ pub fn compute_rif(
     let sd = var.sqrt();
 
     match stat {
+        RifStat::Mean => Ok(RifVector {
+            stat,
+            stat_value: mu,
+            values: y.to_vec(),
+            bandwidth: None,
+            density_at_q: None,
+        }),
         RifStat::Variance => {
             let values: Vec<f64> = y.iter().map(|&yi| (yi - mu).powi(2)).collect();
             Ok(RifVector {
@@ -217,6 +232,62 @@ pub fn compute_rif(
                 density_at_q: None,
             })
         }
+        RifStat::Atkinson(eps) => {
+            if eps <= 0.0 {
+                return Err("Atkinson RIF requires epsilon > 0".into());
+            }
+            if mu <= 0.0 {
+                return Err("Atkinson RIF requires positive mean".into());
+            }
+            let inv_mu = 1.0 / mu;
+            if (eps - 1.0).abs() < 1e-12 {
+                let mut sum_l = 0.0;
+                for i in 0..n {
+                    if y[i] <= 0.0 {
+                        return Err("Atkinson RIF requires strictly positive y".into());
+                    }
+                    sum_l += w[i] * (mu / y[i]).ln();
+                }
+                let tl = sum_l / total_w;
+                let a1 = 1.0 - (-tl).exp();
+                let mut values = Vec::with_capacity(n);
+                for &yi in y {
+                    let if_tl = (mu / yi).ln() + yi * inv_mu - 1.0 - tl;
+                    values.push(a1 + (1.0 - a1) * if_tl);
+                }
+                Ok(RifVector {
+                    stat,
+                    stat_value: a1,
+                    values,
+                    bandwidth: None,
+                    density_at_q: None,
+                })
+            } else {
+                let p = 1.0 - eps;
+                let mut sum_rp = 0.0;
+                for i in 0..n {
+                    if y[i] <= 0.0 {
+                        return Err("Atkinson RIF requires strictly positive y".into());
+                    }
+                    sum_rp += w[i] * (y[i] * inv_mu).powf(p);
+                }
+                let mp = sum_rp / total_w;
+                let a_eps = 1.0 - mp.powf(1.0 / p);
+                let mut values = Vec::with_capacity(n);
+                for &yi in y {
+                    let r = yi * inv_mu;
+                    let if_a = (1.0 - a_eps) * ((r - 1.0) - (r.powf(p) / mp - 1.0) / p);
+                    values.push(a_eps + if_a);
+                }
+                Ok(RifVector {
+                    stat,
+                    stat_value: a_eps,
+                    values,
+                    bandwidth: None,
+                    density_at_q: None,
+                })
+            }
+        }
         RifStat::Gini => {
             if mu <= 0.0 {
                 return Err("Gini RIF requires strictly positive mean".into());
@@ -225,14 +296,12 @@ pub fn compute_rif(
             let inv_w = 1.0 / total_w;
             let inv_mu = 1.0 / mu;
 
-            // Compute exact mid-rank F_i, mid-point generalized Lorenz GL_i, and Gini G.
             let mut cum_p = 0.0;
             let mut cum_py = 0.0;
             let mut sum_py_f = 0.0;
             let mut f_sorted = vec![0.0; n];
             let mut gl_sorted = vec![0.0; n];
 
-            // Handle ties properly by assigning block-averaged F and GL so identical y get identical RIF.
             let mut i = 0;
             while i < n {
                 let val = y[order[i]];
@@ -272,6 +341,68 @@ pub fn compute_rif(
                 density_at_q: None,
             })
         }
+        RifStat::TopShare(top_frac) => {
+            if !(0.0 < top_frac && top_frac < 1.0) {
+                return Err("TopShare fraction must be strictly in (0, 1)".into());
+            }
+            if mu <= 0.0 {
+                return Err("TopShare RIF requires positive mean".into());
+            }
+            let tau = 1.0 - top_frac;
+            let order = argsort_f64(y);
+            let ys: Vec<f64> = order.iter().map(|&idx| y[idx]).collect();
+            let ws: Vec<f64> = order.iter().map(|&idx| w[idx]).collect();
+            let q = weighted_quantiles_sorted(&ys, &ws, total_w, &[tau])[0];
+            let l_tau = lorenz_ordinates_sorted(&ys, &ws, total_w, sum_wy, &[tau])[0];
+            let top_share = 1.0 - l_tau;
+            let inv_mu = 1.0 / mu;
+            let mut values = Vec::with_capacity(n);
+            for &yi in y {
+                let ind = if yi <= q { 1.0 } else { 0.0 };
+                let if_l = inv_mu * ((yi - q) * ind + tau * q - yi * l_tau);
+                values.push(top_share - if_l);
+            }
+            Ok(RifVector {
+                stat,
+                stat_value: top_share,
+                values,
+                bandwidth: None,
+                density_at_q: None,
+            })
+        }
+        RifStat::Palma => {
+            if mu <= 0.0 {
+                return Err("Palma RIF requires positive mean".into());
+            }
+            let order = argsort_f64(y);
+            let ys: Vec<f64> = order.iter().map(|&idx| y[idx]).collect();
+            let ws: Vec<f64> = order.iter().map(|&idx| w[idx]).collect();
+            let qs = weighted_quantiles_sorted(&ys, &ws, total_w, &[0.40, 0.90]);
+            let ls = lorenz_ordinates_sorted(&ys, &ws, total_w, sum_wy, &[0.40, 0.90]);
+            let (q40, q90) = (qs[0], qs[1]);
+            let (l40, l90) = (ls[0], ls[1]);
+            if l40 <= 1e-12 {
+                return Err("Palma RIF undefined when bottom 40% share is <= 0".into());
+            }
+            let palma = (1.0 - l90) / l40;
+            let inv_mu = 1.0 / mu;
+            let mut values = Vec::with_capacity(n);
+            for &yi in y {
+                let ind40 = if yi <= q40 { 1.0 } else { 0.0 };
+                let ind90 = if yi <= q90 { 1.0 } else { 0.0 };
+                let if_l40 = inv_mu * ((yi - q40) * ind40 + 0.40 * q40 - yi * l40);
+                let if_l90 = inv_mu * ((yi - q90) * ind90 + 0.90 * q90 - yi * l90);
+                let if_palma = -if_l90 / l40 - palma * if_l40 / l40;
+                values.push(palma + if_palma);
+            }
+            Ok(RifVector {
+                stat,
+                stat_value: palma,
+                values,
+                bandwidth: None,
+                density_at_q: None,
+            })
+        }
         RifStat::Quantile(tau) => {
             if !(0.0 < tau && tau < 1.0) {
                 return Err("quantile tau must be strictly in (0, 1)".into());
@@ -297,6 +428,36 @@ pub fn compute_rif(
                 values,
                 bandwidth: Some(h),
                 density_at_q: Some(fq),
+            })
+        }
+        RifStat::InterquantileRange { tau_hi, tau_lo } => {
+            if !(0.0 < tau_lo && tau_lo < tau_hi && tau_hi < 1.0) {
+                return Err("require 0 < tau_lo < tau_hi < 1".into());
+            }
+            let order = argsort_f64(y);
+            let ys: Vec<f64> = order.iter().map(|&idx| y[idx]).collect();
+            let ws: Vec<f64> = order.iter().map(|&idx| w[idx]).collect();
+            let qs = weighted_quantiles_sorted(&ys, &ws, total_w, &[tau_lo, tau_hi]);
+            let (q_lo, q_hi) = (qs[0], qs[1]);
+            let h = bandwidth_override.unwrap_or_else(|| silverman_bandwidth(&ys, &ws, total_w, sd));
+            let f_lo = weighted_kde_at(&ys, &ws, total_w, q_lo, h, kernel);
+            let f_hi = weighted_kde_at(&ys, &ws, total_w, q_hi, h, kernel);
+            if f_lo <= 1e-15 || f_hi <= 1e-15 {
+                return Err("estimated density at quantile is near zero".into());
+            }
+            let iqr = q_hi - q_lo;
+            let mut values = Vec::with_capacity(n);
+            for &yi in y {
+                let if_hi = (tau_hi - if yi <= q_hi { 1.0 } else { 0.0 }) / f_hi;
+                let if_lo = (tau_lo - if yi <= q_lo { 1.0 } else { 0.0 }) / f_lo;
+                values.push(iqr + if_hi - if_lo);
+            }
+            Ok(RifVector {
+                stat,
+                stat_value: iqr,
+                values,
+                bandwidth: Some(h),
+                density_at_q: None,
             })
         }
         RifStat::QuantileRatio { tau_hi, tau_lo } | RifStat::LogQuantileRatio { tau_hi, tau_lo } => {
@@ -346,11 +507,7 @@ pub fn compute_rif(
 }
 
 /// Runs an FFL (2009) unconditional RIF regression with optional multi-way HDFE absorption
-/// (`rifhdreg`).
-/// - If `fe_dims` is empty, prepends an intercept to `x` and runs WLS on `RIF(y)`.
-/// - If `fe_dims` is non-empty, absorbs all FE dimensions from `RIF(y)` and every column of `x`
-///   via Symmetric Kaczmarz + CG (no intercept, since FE absorbs the constant), and applies
-///   exact `df_absorbed` degrees-of-freedom correction to HC1 / CR1 cluster SEs!
+/// (`rifhdreg`). Absorbs `RIF(y)` and all columns of `x` in parallel via `std::thread::scope`.
 pub fn rif_hd_regression(
     y: &[f64],
     x: &ColMatrix,
@@ -361,8 +518,35 @@ pub fn rif_hd_regression(
     bandwidth_override: Option<f64>,
     vcov_type: VcovType<'_>,
 ) -> Result<RifRegressionResult, String> {
-    let rif = compute_rif(y, w, stat, kernel, bandwidth_override)?;
+    rif_hd_regression_with_options(
+        y,
+        x,
+        w,
+        fe_dims,
+        stat,
+        kernel,
+        bandwidth_override,
+        vcov_type,
+        false,
+    )
+}
+
+/// Runs an FFL (2009) unconditional RIF regression with optional iterative singleton pruning
+/// (`drop_singletons = true` matches `reghdfe` / `fixest` default behavior on unbalanced panels).
+#[allow(clippy::too_many_arguments)]
+pub fn rif_hd_regression_with_options(
+    y: &[f64],
+    x: &ColMatrix,
+    w: &[f64],
+    fe_dims: &[&[u64]],
+    stat: RifStat,
+    kernel: DensityKernel,
+    bandwidth_override: Option<f64>,
+    vcov_type: VcovType<'_>,
+    drop_singletons: bool,
+) -> Result<RifRegressionResult, String> {
     if fe_dims.is_empty() {
+        let rif = compute_rif(y, w, stat, kernel, bandwidth_override)?;
         let x_with_const = x.with_intercept();
         let wls = wls_fit(&x_with_const, &rif.values, w, vcov_type, 0)?;
         return Ok(RifRegressionResult {
@@ -370,37 +554,189 @@ pub fn rif_hd_regression(
             wls,
             fe_dims_absorbed: 0,
             df_absorbed: 0,
+            n_singletons_dropped: 0,
             cg_iters_y: 0,
         });
     }
 
-    let proj = HdfeProjector::new(fe_dims, w)?;
-    let (y_tilde, cg_iters_y) = proj.absorb(&rif.values, 1e-10, 500);
-    let mut x_tilde_cols = Vec::with_capacity(x.ncols());
-    for col in &x.cols {
-        let (c_tilde, _) = proj.absorb(col, 1e-10, 500);
-        x_tilde_cols.push(c_tilde);
+    let proj = HdfeProjector::new_with_options(fe_dims, w, drop_singletons)?;
+    let dropped = proj.n_singletons_dropped;
+
+    let cl_buf: Option<Vec<u64>> = if dropped > 0 {
+        match vcov_type {
+            VcovType::Cluster(c) | VcovType::ClusterCr3(c) => {
+                Some(proj.kept_indices.iter().map(|&i| c[i]).collect())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (y_use, x_use, w_use);
+    let vcov_use = if dropped > 0 {
+        let idx = &proj.kept_indices;
+        y_use = idx.iter().map(|&i| y[i]).collect::<Vec<f64>>();
+        w_use = idx.iter().map(|&i| w[i]).collect::<Vec<f64>>();
+        x_use = x.subset_rows(idx);
+        match vcov_type {
+            VcovType::Cluster(_) => VcovType::Cluster(cl_buf.as_deref().unwrap()),
+            VcovType::ClusterCr3(_) => VcovType::ClusterCr3(cl_buf.as_deref().unwrap()),
+            other => other,
+        }
+    } else {
+        y_use = Vec::new();
+        w_use = Vec::new();
+        x_use = ColMatrix {
+            nrows: 0,
+            cols: Vec::new(),
+        };
+        vcov_type
+    };
+
+    let y_sl: &[f64] = if dropped > 0 { &y_use } else { y };
+    let w_sl: &[f64] = if dropped > 0 { &w_use } else { w };
+    let x_ref: &ColMatrix = if dropped > 0 { &x_use } else { x };
+
+    let rif = compute_rif(y_sl, w_sl, stat, kernel, bandwidth_override)?;
+
+    let mut batch: Vec<&[f64]> = Vec::with_capacity(x_ref.ncols() + 1);
+    batch.push(&rif.values);
+    for col in &x_ref.cols {
+        batch.push(col.as_slice());
     }
+    let mut absorbed = proj.absorb_batch(&batch, 1e-10, 500);
+    let (y_tilde, cg_iters_y) = absorbed.remove(0);
+    let x_tilde_cols: Vec<Vec<f64>> = absorbed.into_iter().map(|(c, _)| c).collect();
     let x_tilde = ColMatrix::from_cols(x_tilde_cols);
-    let wls = wls_fit(&x_tilde, &y_tilde, w, vcov_type, proj.df_absorbed)?;
+    let df_eff = match vcov_use {
+        VcovType::Cluster(cl) => proj.df_absorbed_for_cluster(cl),
+        _ => proj.df_absorbed,
+    };
+    let wls = wls_fit(&x_tilde, &y_tilde, w_sl, vcov_use, df_eff)?;
     Ok(RifRegressionResult {
         rif,
         wls,
         fe_dims_absorbed: proj.num_dims(),
         df_absorbed: proj.df_absorbed,
+        n_singletons_dropped: dropped,
         cg_iters_y,
     })
+}
+
+/// Multi-statistic RIF-HDFE batch estimator: builds `HdfeProjector` and absorbs `X` ONCE,
+/// then computes RIFs, absorbs each `RIF_s`, and runs WLS across all `stats` in parallel!
+/// Dramatically faster than repeated `rifhdreg` calls across deciles (q10..q90 + Gini).
+#[allow(clippy::too_many_arguments)]
+pub fn rif_hd_regression_multi(
+    y: &[f64],
+    x: &ColMatrix,
+    w: &[f64],
+    fe_dims: &[&[u64]],
+    stats: &[RifStat],
+    kernel: DensityKernel,
+    bandwidth_override: Option<f64>,
+    vcov_type: VcovType<'_>,
+    drop_singletons: bool,
+) -> Result<Vec<RifRegressionResult>, String> {
+    if stats.is_empty() {
+        return Ok(Vec::new());
+    }
+    if fe_dims.is_empty() {
+        let x_const = x.with_intercept();
+        let mut results = Vec::with_capacity(stats.len());
+        for &st in stats {
+            let rif = compute_rif(y, w, st, kernel, bandwidth_override)?;
+            let wls = wls_fit(&x_const, &rif.values, w, vcov_type.clone(), 0)?;
+            results.push(RifRegressionResult {
+                rif,
+                wls,
+                fe_dims_absorbed: 0,
+                df_absorbed: 0,
+                n_singletons_dropped: 0,
+                cg_iters_y: 0,
+            });
+        }
+        return Ok(results);
+    }
+
+    let proj = HdfeProjector::new_with_options(fe_dims, w, drop_singletons)?;
+    let dropped = proj.n_singletons_dropped;
+    let cl_buf: Option<Vec<u64>> = if dropped > 0 {
+        match vcov_type {
+            VcovType::Cluster(c) | VcovType::ClusterCr3(c) => {
+                Some(proj.kept_indices.iter().map(|&i| c[i]).collect())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (y_use, x_use, w_use);
+    let vcov_use = if dropped > 0 {
+        let idx = &proj.kept_indices;
+        y_use = idx.iter().map(|&i| y[i]).collect::<Vec<f64>>();
+        w_use = idx.iter().map(|&i| w[i]).collect::<Vec<f64>>();
+        x_use = x.subset_rows(idx);
+        match vcov_type {
+            VcovType::Cluster(_) => VcovType::Cluster(cl_buf.as_deref().unwrap()),
+            VcovType::ClusterCr3(_) => VcovType::ClusterCr3(cl_buf.as_deref().unwrap()),
+            other => other,
+        }
+    } else {
+        y_use = Vec::new();
+        w_use = Vec::new();
+        x_use = ColMatrix {
+            nrows: 0,
+            cols: Vec::new(),
+        };
+        vcov_type
+    };
+    let y_sl: &[f64] = if dropped > 0 { &y_use } else { y };
+    let w_sl: &[f64] = if dropped > 0 { &w_use } else { w };
+    let x_ref: &ColMatrix = if dropped > 0 { &x_use } else { x };
+
+    // Absorb X ONCE across all statistics.
+    let x_slices: Vec<&[f64]> = x_ref.cols.iter().map(|c| c.as_slice()).collect();
+    let x_tilde_cols: Vec<Vec<f64>> = proj
+        .absorb_batch(&x_slices, 1e-10, 500)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let x_tilde = ColMatrix::from_cols(x_tilde_cols);
+
+    // Compute RIFs for each stat, absorb all RIFs in parallel, then fit WLS.
+    let rifs: Result<Vec<RifVector>, String> = stats
+        .iter()
+        .map(|&st| compute_rif(y_sl, w_sl, st, kernel, bandwidth_override))
+        .collect();
+    let rifs = rifs?;
+    let rif_slices: Vec<&[f64]> = rifs.iter().map(|r| r.values.as_slice()).collect();
+    let absorbed_rifs = proj.absorb_batch(&rif_slices, 1e-10, 500);
+
+    let df_eff = match vcov_use {
+        VcovType::Cluster(cl) => proj.df_absorbed_for_cluster(cl),
+        _ => proj.df_absorbed,
+    };
+    let mut out = Vec::with_capacity(stats.len());
+    for (rif, (y_tilde, cg_iters_y)) in rifs.into_iter().zip(absorbed_rifs.into_iter()) {
+        let wls = wls_fit(&x_tilde, &y_tilde, w_sl, vcov_use.clone(), df_eff)?;
+        out.push(RifRegressionResult {
+            rif,
+            wls,
+            fe_dims_absorbed: proj.num_dims(),
+            df_absorbed: proj.df_absorbed,
+            n_singletons_dropped: dropped,
+            cg_iters_y,
+        });
+    }
+    Ok(out)
 }
 
 /// Runs DiNardo-Fortin-Lemieux (1996) / FFL (2018) Reweighted RIF-Oaxaca-Blinder
 /// decomposition (`oaxaca_rif`), comparing Group A (`is_group_a[i] == true`) vs
 /// Group B (`is_group_a[i] == false`), with counterfactual C reweighting Group B
 /// to match Group A's covariate distribution via weighted logistic propensity scores.
-///
-/// Exact identities:
-/// - `total_diff == stat_a - stat_b == composition_total + structure_total`
-/// - `composition_total == pure_composition + specification_error`
-/// - `structure_total == pure_structure + reweighting_error`
+#[allow(clippy::too_many_arguments)]
 pub fn dfl_oaxaca_rif(
     y: &[f64],
     x: &ColMatrix,
@@ -428,16 +764,16 @@ pub fn dfl_oaxaca_rif(
         }
         let na = idx_a.len();
         let nb = idx_b.len();
-        let mut rng = Rng::from_seed(bootstrap_seed);
-        let mut draws = vec![[0.0f64; 7]; n_bootstrap];
-        let mut ok_cnt = 0usize;
+        let n_threads = default_threads(n_bootstrap * n, 16_384).min(n_bootstrap);
+        let has_z = z_reweight.is_some();
 
-        let mut by = vec![0.0; n];
-        let mut bw = vec![0.0; n];
-        let mut bgrp = vec![false; n];
-        let mut bidx = vec![0usize; n];
-
-        for _ in 0..n_bootstrap {
+        let run_rep = |rep: usize| -> Option<[f64; 7]> {
+            let seed = bootstrap_seed.wrapping_add((rep as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut rng = Rng::from_seed(seed);
+            let mut by = vec![0.0; n];
+            let mut bw = vec![0.0; n];
+            let mut bgrp = vec![false; n];
+            let mut bidx = vec![0usize; n];
             for k in 0..na {
                 let s = idx_a[rng.gen_usize(na)];
                 bidx[k] = s;
@@ -453,29 +789,52 @@ pub fn dfl_oaxaca_rif(
                 bgrp[na + k] = false;
             }
             let bx = x.subset_rows(&bidx);
-            let bz = if z_reweight.is_some() {
+            let bz = if has_z {
                 z.subset_rows(&bidx)
             } else {
                 bx.clone()
             };
-            if let Ok(r) = dfl_oaxaca_rif_core(&by, &bx, &bz, &bw, &bgrp, stat, kernel) {
-                draws[ok_cnt] = [
-                    r.total_diff,
-                    r.composition_total,
-                    r.structure_total,
-                    r.pure_composition,
-                    r.specification_error,
-                    r.pure_structure,
-                    r.reweighting_error,
-                ];
-                ok_cnt += 1;
-            }
-        }
+            dfl_oaxaca_rif_core(&by, &bx, &bz, &bw, &bgrp, stat, kernel)
+                .ok()
+                .map(|r| {
+                    [
+                        r.total_diff,
+                        r.composition_total,
+                        r.structure_total,
+                        r.pure_composition,
+                        r.specification_error,
+                        r.pure_structure,
+                        r.reweighting_error,
+                    ]
+                })
+        };
+
+        let draws: Vec<[f64; 7]> = if n_threads <= 1 {
+            (0..n_bootstrap).filter_map(run_rep).collect()
+        } else {
+            let chunk = (n_bootstrap + n_threads - 1) / n_threads;
+            let parts: Vec<Vec<[f64; 7]>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for t in 0..n_threads {
+                    let lo = t * chunk;
+                    let hi = ((t + 1) * chunk).min(n_bootstrap);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let f = &run_rep;
+                    handles.push(s.spawn(move || (lo..hi).filter_map(f).collect::<Vec<_>>()));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            parts.into_iter().flatten().collect()
+        };
+
+        let ok_cnt = draws.len();
         if ok_cnt > 1 {
             let mut ses = [0.0; 7];
             for col in 0..7 {
-                let mean = draws[..ok_cnt].iter().map(|d| d[col]).sum::<f64>() / ok_cnt as f64;
-                let var = draws[..ok_cnt]
+                let mean = draws.iter().map(|d| d[col]).sum::<f64>() / ok_cnt as f64;
+                let var = draws
                     .iter()
                     .map(|d| (d[col] - mean).powi(2))
                     .sum::<f64>()
@@ -545,23 +904,42 @@ fn dfl_oaxaca_rif_core(
 
     let mut wc = Vec::with_capacity(idx_b.len());
     for &i in &idx_b {
-        // Clip extreme propensity scores to avoid infinite weight explosion.
         let pi = probs[i].clamp(1e-4, 1.0 - 1e-4);
         let psi = (pi / (1.0 - pi)) * odds_ratio_scale;
         wc.push(w[i] * psi);
     }
 
-    // Step 3: Compute RIFs for A, B, and Counterfactual C.
-    let rif_a = compute_rif(&ya, &wa, stat, kernel, None)?;
-    let rif_b = compute_rif(&yb, &wb, stat, kernel, None)?;
-    let rif_c = compute_rif(&yb, &wc, stat, kernel, None)?;
+    // Step 3 & 4: Compute RIFs & fit RIF-WLS regressions on A, B, and C concurrently!
+    let (fit_a, fit_b, fit_c) = if n >= 16_384 {
+        std::thread::scope(|s| {
+            let ha = s.spawn(|| -> Result<WlsResult, String> {
+                let rif = compute_rif(&ya, &wa, stat, kernel, None)?;
+                wls_fit(&xa, &rif.values, &wa, VcovType::Hc1, 0)
+            });
+            let hb = s.spawn(|| -> Result<WlsResult, String> {
+                let rif = compute_rif(&yb, &wb, stat, kernel, None)?;
+                wls_fit(&xb, &rif.values, &wb, VcovType::Hc1, 0)
+            });
+            let hc = s.spawn(|| -> Result<WlsResult, String> {
+                let rif = compute_rif(&yb, &wc, stat, kernel, None)?;
+                wls_fit(&xb, &rif.values, &wc, VcovType::Hc1, 0)
+            });
+            let ra = ha.join().unwrap()?;
+            let rb = hb.join().unwrap()?;
+            let rc = hc.join().unwrap()?;
+            Ok::<_, String>((ra, rb, rc))
+        })?
+    } else {
+        let rif_a = compute_rif(&ya, &wa, stat, kernel, None)?;
+        let rif_b = compute_rif(&yb, &wb, stat, kernel, None)?;
+        let rif_c = compute_rif(&yb, &wc, stat, kernel, None)?;
+        (
+            wls_fit(&xa, &rif_a.values, &wa, VcovType::Hc1, 0)?,
+            wls_fit(&xb, &rif_b.values, &wb, VcovType::Hc1, 0)?,
+            wls_fit(&xb, &rif_c.values, &wc, VcovType::Hc1, 0)?,
+        )
+    };
 
-    // Step 4: Fit RIF-WLS regressions on A, B, and C.
-    let fit_a = wls_fit(&xa, &rif_a.values, &wa, VcovType::Hc1, 0)?;
-    let fit_b = wls_fit(&xb, &rif_b.values, &wb, VcovType::Hc1, 0)?;
-    let fit_c = wls_fit(&xb, &rif_c.values, &wc, VcovType::Hc1, 0)?;
-
-    // Weighted means of covariates (with intercept) under A, B, and Counterfactual C.
     let p = x_const.ncols();
     let sum_wa: f64 = wa.iter().sum();
     let sum_wb: f64 = wb.iter().sum();
@@ -576,10 +954,6 @@ fn dfl_oaxaca_rif_core(
         mean_xc[j] = xb.cols[j].iter().zip(&wc).map(|(v, wi)| v * wi).sum::<f64>() / sum_wc;
     }
 
-    // Exact FFL (2018) 4-way decomposition using RIF regression means
-    // (note: for quantile RIFs, mean(RIF) can differ slightly from q_tau due to finite-sample
-    // indicator ties, so using `stat_a = mean_xa' gamma_a` guarantees exact additive closure;
-    // for Gini/Variance/Theil, `mean(RIF) == stat_value` identically to 1e-15).
     let mean_rif_a: f64 = (0..p).map(|j| mean_xa[j] * fit_a.beta[j]).sum();
     let mean_rif_b: f64 = (0..p).map(|j| mean_xb[j] * fit_b.beta[j]).sum();
     let mean_rif_c: f64 = (0..p).map(|j| mean_xc[j] * fit_c.beta[j]).sum();
